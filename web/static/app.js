@@ -1,126 +1,870 @@
-import {
-  CHUNK_SIZE,
-  MAX_EXPORT_W,
-  MAX_EXPORT_H,
-  MAX_VIEWPORT_W,
-  MAX_VIEWPORT_H,
-  MIN_WORLD,
-  MAX_WORLD,
-  chunkOf,
-  localOf,
-  chunkOrigin,
-  regionOf,
-  clampWorld,
-  hashBookmark,
-  parseHashTarget,
-} from './sha256.js';
-import {
-  TOOL,
-  MAX_STROKE_POINTS,
-  rasterizeShape,
-  rasterizeStroke,
-  brushDisk,
-  constrainLine45,
-  constrainSquare,
-} from './raster.js';
-import {
-  OP,
-  encodeHello,
-  encodeViewport,
-  encodeStroke,
-  encodeShape,
-  encodeChatSend,
-  encodeCursor,
-  decodeMessage,
-} from './protocol.js';
+// web/src/sha256.ts
+var CHUNK_SHIFT = 8n;
+var CHUNK_SIZE = 256;
+var CHUNK_MASK = 255n;
+var REGION_SHIFT = 11n;
+var MAX_VIEWPORT_W = 800;
+var MAX_VIEWPORT_H = 600;
+var MAX_EXPORT_W = 1920;
+var MAX_EXPORT_H = 1080;
+var GUARD_MARGIN = 1n << 20n;
+var MIN_WORLD = -(1n << 63n) + GUARD_MARGIN;
+var MAX_WORLD = (1n << 63n) - 1n - GUARD_MARGIN;
+var K = new Uint32Array([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+var H_INIT = new Uint32Array([
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225
+]);
+function rotr(x, n) {
+  return x >>> n | x << 32 - n;
+}
+function sha256Bytes(msg) {
+  const bitLen = BigInt(msg.length) * 8n;
+  const padLen = msg.length + 9 + 63 >> 6 << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(msg, 0);
+  buf[msg.length] = 128;
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(padLen - 8, bitLen, false);
+  const H = new Uint32Array(H_INIT);
+  const W = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      W[i] = view.getUint32(off + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ W[i - 15] >>> 3;
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ W[i - 2] >>> 10;
+      W[i] = W[i - 16] + s0 + W[i - 7] + s1 >>> 0;
+    }
+    let a = H[0];
+    let b = H[1];
+    let c = H[2];
+    let d = H[3];
+    let e = H[4];
+    let f = H[5];
+    let g = H[6];
+    let h = H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = e & f ^ ~e & g;
+      const temp1 = h + S1 + ch + K[i] + W[i] >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = a & b ^ a & c ^ b & c;
+      const temp2 = S0 + maj >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1 >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2 >>> 0;
+    }
+    H[0] = H[0] + a >>> 0;
+    H[1] = H[1] + b >>> 0;
+    H[2] = H[2] + c >>> 0;
+    H[3] = H[3] + d >>> 0;
+    H[4] = H[4] + e >>> 0;
+    H[5] = H[5] + f >>> 0;
+    H[6] = H[6] + g >>> 0;
+    H[7] = H[7] + h >>> 0;
+  }
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) {
+    outView.setUint32(i * 4, H[i], false);
+  }
+  return out;
+}
+function clampWorld(v) {
+  const bv = BigInt(v);
+  if (bv < MIN_WORLD) return MIN_WORLD;
+  if (bv > MAX_WORLD) return MAX_WORLD;
+  return bv;
+}
+function chunkOf(v) {
+  return v >> CHUNK_SHIFT;
+}
+function localOf(v) {
+  return Number(v & CHUNK_MASK);
+}
+function chunkOrigin(c) {
+  return c << CHUNK_SHIFT;
+}
+function regionOf(v) {
+  return v >> REGION_SHIFT;
+}
+var CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/;
+function normalizeTag(raw) {
+  let s = raw.trim().replace(/^#+/, "").trim();
+  if (!s || CONTROL_RE.test(s)) return "";
+  s = s.toLowerCase();
+  const runes = Array.from(s);
+  if (runes.length > 64) {
+    s = runes.slice(0, 64).join("");
+  }
+  return s;
+}
+var textEncoder = new TextEncoder();
+function hashBookmark(raw) {
+  const tag = normalizeTag(raw);
+  if (!tag) return null;
+  const sum = sha256Bytes(textEncoder.encode(tag));
+  const view = new DataView(sum.buffer);
+  const x = clampWorld(view.getBigInt64(0, false));
+  const y = clampWorld(view.getBigInt64(8, false));
+  return { tag, x, y };
+}
+function parseHashTarget(raw) {
+  const s = raw.trim().replace(/^#+/, "").trim();
+  if (!s) {
+    return { x: 0n, y: 0n, tag: "", isOrigin: true };
+  }
+  if (s.startsWith("@")) {
+    const parts = s.slice(1).split(",");
+    if (parts.length !== 2) return null;
+    const xs = parts[0].trim();
+    const ys = parts[1].trim();
+    if (!/^-?\d+$/.test(xs) || !/^-?\d+$/.test(ys)) return null;
+    return {
+      x: clampWorld(BigInt(xs)),
+      y: clampWorld(BigInt(ys)),
+      tag: "",
+      isOrigin: false
+    };
+  }
+  const bm = hashBookmark(s);
+  if (!bm) return null;
+  return { x: bm.x, y: bm.y, tag: bm.tag, isOrigin: false };
+}
 
-const PALETTE = [
-  '#000000', '#1e293b', '#475569', '#94a3b8', '#cbd5e1', '#ffffff', '#ef4444', '#f97316',
-  '#f59e0b', '#eab308', '#84cc16', '#22c55e', '#10b981', '#14b8a6', '#06b6d4', '#0ea5e9',
-  '#3b82f6', '#6366f1', '#8b5cf6', '#a855f7', '#d946ef', '#ec4899', '#f43f5e', '#881337',
-  '#7c2d12', '#78350f', '#365314', '#14532d', '#164e63', '#1e3a8a', '#3b0764', '#500724',
+// web/src/raster.ts
+var MAX_BRUSH_SIZE = 8;
+var MAX_STROKE_POINTS = 512;
+var TOOL = Object.freeze({
+  LINE: 1,
+  RECT: 2,
+  RECT_FILLED: 3,
+  CIRCLE: 4,
+  CIRCLE_FILLED: 5
+});
+function rasterizeLine(x0, y0, x1, y1) {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  const sx = dx < 0 ? -1 : 1;
+  const sy = dy < 0 ? -1 : 1;
+  const pts = [];
+  let x = 0;
+  let y = 0;
+  let err = ax - ay;
+  for (; ; ) {
+    pts.push([x0 + BigInt(x), y0 + BigInt(y)]);
+    if (x === dx && y === dy) break;
+    const e2 = 2 * err;
+    if (e2 > -ay) {
+      err -= ay;
+      x += sx;
+    }
+    if (e2 < ax) {
+      err += ax;
+      y += sy;
+    }
+  }
+  return pts;
+}
+function rasterizeRect(x0, y0, x1, y1, filled = false) {
+  const minX = x0 < x1 ? x0 : x1;
+  const maxX = x0 < x1 ? x1 : x0;
+  const minY = y0 < y1 ? y0 : y1;
+  const maxY = y0 < y1 ? y1 : y0;
+  const w = Number(maxX - minX);
+  const h = Number(maxY - minY);
+  const pts = [];
+  if (filled || w <= 1 || h <= 1) {
+    for (let y = 0; y <= h; y++) {
+      const wy = minY + BigInt(y);
+      for (let x = 0; x <= w; x++) {
+        pts.push([minX + BigInt(x), wy]);
+      }
+    }
+    return pts;
+  }
+  const botY = minY + BigInt(h);
+  for (let x = 0; x <= w; x++) {
+    pts.push([minX + BigInt(x), minY]);
+  }
+  for (let y = 1; y < h; y++) {
+    const wy = minY + BigInt(y);
+    pts.push([minX, wy]);
+    pts.push([minX + BigInt(w), wy]);
+  }
+  for (let x = 0; x <= w; x++) {
+    pts.push([minX + BigInt(x), botY]);
+  }
+  return pts;
+}
+function rasterizeEllipse(x0, y0, x1, y1, filled = false) {
+  const minX = x0 < x1 ? x0 : x1;
+  const maxX = x0 < x1 ? x1 : x0;
+  const minY = y0 < y1 ? y0 : y1;
+  const maxY = y0 < y1 ? y1 : y0;
+  const w = Number(maxX - minX);
+  const h = Number(maxY - minY);
+  if (w <= 1 || h <= 1) {
+    return rasterizeRect(minX, minY, maxX, maxY, true);
+  }
+  const left = new Int32Array(h + 1);
+  const right = new Int32Array(h + 1);
+  const seen = new Uint8Array(h + 1);
+  const recordSpan = (sx0, sx1, sy) => {
+    if (sy < 0 || sy > h) return;
+    if (sx0 < 0) sx0 = 0;
+    if (sx1 > w) sx1 = w;
+    if (sx0 > sx1) return;
+    if (!seen[sy]) {
+      left[sy] = sx0;
+      right[sy] = sx1;
+      seen[sy] = 1;
+      return;
+    }
+    if (sx0 < left[sy]) left[sy] = sx0;
+    if (sx1 > right[sy]) right[sy] = sx1;
+  };
+  const a = w;
+  const b = h;
+  const b1 = b & 1;
+  let lx0 = 0;
+  let lx1 = a;
+  let ly0 = b + 1 >> 1;
+  let ly1 = ly0 - b1;
+  let dx = 4 * (1 - a) * b * b;
+  let dy = 4 * (b1 + 1) * a * a;
+  let err = dx + dy + b1 * a * a;
+  const a8 = 8 * a * a;
+  const b8 = 8 * b * b;
+  const pts = [];
+  const outlineSeen = /* @__PURE__ */ new Set();
+  const addOutline = (px, py) => {
+    if (px < 0 || px > a || py < 0 || py > b) return;
+    const key = py * (w + 1) + px;
+    if (outlineSeen.has(key)) return;
+    outlineSeen.add(key);
+    pts.push([minX + BigInt(px), minY + BigInt(py)]);
+  };
+  for (; ; ) {
+    if (filled) {
+      recordSpan(lx0, lx1, ly0);
+      recordSpan(lx0, lx1, ly1);
+    } else {
+      addOutline(lx1, ly0);
+      addOutline(lx0, ly0);
+      addOutline(lx0, ly1);
+      addOutline(lx1, ly1);
+    }
+    const e2 = 2 * err;
+    if (e2 <= dy) {
+      ly0++;
+      ly1--;
+      dy += a8;
+      err += dy;
+    }
+    if (e2 >= dx || 2 * err > dy) {
+      lx0++;
+      lx1--;
+      dx += b8;
+      err += dx;
+    }
+    if (lx0 > lx1) break;
+  }
+  while (ly0 - ly1 <= b) {
+    if (filled) {
+      recordSpan(lx0 - 1, lx1 + 1, ly0);
+      recordSpan(lx0 - 1, lx1 + 1, ly1);
+    } else {
+      addOutline(lx0 - 1, ly0);
+      addOutline(lx1 + 1, ly0);
+      addOutline(lx0 - 1, ly1);
+      addOutline(lx1 + 1, ly1);
+    }
+    ly0++;
+    ly1--;
+  }
+  if (!filled) return pts;
+  const filledPts = [];
+  for (let y = 0; y <= h; y++) {
+    if (!seen[y]) continue;
+    const wy = minY + BigInt(y);
+    for (let x = left[y]; x <= right[y]; x++) {
+      filledPts.push([minX + BigInt(x), wy]);
+    }
+  }
+  return filledPts;
+}
+function brushOffsets(size) {
+  let s = size | 0;
+  if (s <= 1) return [[0, 0]];
+  if (s > MAX_BRUSH_SIZE) s = MAX_BRUSH_SIZE;
+  const rLo = -Math.floor((s - 1) / 2);
+  const rHi = Math.floor(s / 2);
+  const sum = rLo + rHi;
+  const s2 = s * s;
+  const offsets = [];
+  for (let dy = rLo; dy <= rHi; dy++) {
+    const cy2 = 2 * dy - sum;
+    for (let dx = rLo; dx <= rHi; dx++) {
+      const cx2 = 2 * dx - sum;
+      if (cx2 * cx2 + cy2 * cy2 <= s2) {
+        offsets.push([dx, dy]);
+      }
+    }
+  }
+  return offsets;
+}
+function expandWithBrush(base, size) {
+  const s = size | 0;
+  if (s <= 1 || base.length === 0) return [...base];
+  const offsets = brushOffsets(s);
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const [x, y] of base) {
+    for (const [dx, dy] of offsets) {
+      const px = x + BigInt(dx);
+      const py = y + BigInt(dy);
+      if (px < MIN_WORLD || px > MAX_WORLD || py < MIN_WORLD || py > MAX_WORLD) continue;
+      const key = `${px},${py}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push([px, py]);
+    }
+  }
+  return out;
+}
+function rasterizeShape(tool, x0, y0, x1, y1, size = 1) {
+  const spanX = x0 < x1 ? x1 - x0 : x0 - x1;
+  const spanY = y0 < y1 ? y1 - y0 : y0 - y1;
+  if (spanX > BigInt(MAX_VIEWPORT_W) || spanY > BigInt(MAX_VIEWPORT_H)) {
+    throw new Error("shape exceeds maximum viewport bounds");
+  }
+  switch (tool) {
+    case TOOL.LINE:
+      return expandWithBrush(rasterizeLine(x0, y0, x1, y1), size);
+    case TOOL.RECT:
+      return expandWithBrush(rasterizeRect(x0, y0, x1, y1, false), size);
+    case TOOL.RECT_FILLED:
+      return rasterizeRect(x0, y0, x1, y1, true);
+    case TOOL.CIRCLE:
+      return expandWithBrush(rasterizeEllipse(x0, y0, x1, y1, false), size);
+    case TOOL.CIRCLE_FILLED:
+      return rasterizeEllipse(x0, y0, x1, y1, true);
+    default:
+      throw new Error(`unknown shape tool: ${tool}`);
+  }
+}
+function brushDisk(cx, cy, size) {
+  return brushOffsets(size).map(([dx, dy]) => [cx + BigInt(dx), cy + BigInt(dy)]);
+}
+function rasterizeStroke(points, size = 1) {
+  if (points.length === 0 || points.length > MAX_STROKE_POINTS) {
+    throw new Error("invalid stroke points");
+  }
+  for (const [x, y] of points) {
+    if (x < MIN_WORLD || x > MAX_WORLD || y < MIN_WORLD || y > MAX_WORLD) {
+      throw new Error("coordinates outside world bounds");
+    }
+  }
+  if (points.length === 1) {
+    return expandWithBrush(points, size);
+  }
+  const center = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < points.length - 1; i++) {
+    const [x0, y0] = points[i];
+    const [x1, y1] = points[i + 1];
+    const spanX = x1 >= x0 ? x1 - x0 : x0 - x1;
+    const spanY = y1 >= y0 ? y1 - y0 : y0 - y1;
+    if (spanX > BigInt(MAX_VIEWPORT_W) || spanY > BigInt(MAX_VIEWPORT_H)) {
+      throw new Error("stroke segment exceeds maximum viewport bounds");
+    }
+    for (const [px, py] of rasterizeLine(x0, y0, x1, y1)) {
+      const key = `${px},${py}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      center.push([px, py]);
+    }
+  }
+  return expandWithBrush(center, size);
+}
+function constrainLine45(x0, y0, x1, y1) {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  if (ax === 0 && ay === 0) return [x1, y1];
+  if (ax > ay * 2) return [x1, y0];
+  if (ay > ax * 2) return [x0, y1];
+  const len = Math.max(ax, ay);
+  return [
+    x0 + BigInt(dx < 0 ? -len : len),
+    y0 + BigInt(dy < 0 ? -len : len)
+  ];
+}
+function constrainSquare(x0, y0, x1, y1) {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
+  const len = Math.min(Math.max(Math.abs(dx), Math.abs(dy)), MAX_VIEWPORT_H);
+  return [
+    x0 + BigInt(dx < 0 ? -len : len),
+    y0 + BigInt(dy < 0 ? -len : len)
+  ];
+}
+
+// web/src/protocol.ts
+var OP = Object.freeze({
+  HELLO: 1,
+  VIEWPORT: 2,
+  PIXEL_BATCH: 3,
+  SHAPE: 4,
+  CHAT_SEND: 5,
+  CURSOR: 6,
+  STROKE: 7,
+  WELCOME: 129,
+  CHUNK_PNG: 130,
+  PIXEL_BATCH_BROADCAST: 131,
+  SHAPE_BROADCAST: 132,
+  CHAT_MSG: 133,
+  CHAT_HISTORY: 134,
+  PRESENCE: 135,
+  CURSOR_BROADCAST: 136,
+  CURSOR_LEAVE: 137,
+  STROKE_BROADCAST: 138,
+  CHUNK_SPARSE: 139,
+  ERROR: 143
+});
+var encoder = new TextEncoder();
+var decoder = new TextDecoder();
+function readU16String(view, bytes, offset) {
+  const len = view.getUint16(offset, false);
+  const start = offset + 2;
+  const end = start + len;
+  return [decoder.decode(bytes.subarray(start, end)), end];
+}
+function encodeHello(username) {
+  const nameBytes = encoder.encode(username);
+  const buf = new ArrayBuffer(3 + nameBytes.length);
+  const view = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  view.setUint8(0, OP.HELLO);
+  view.setUint16(1, nameBytes.length, false);
+  u8.set(nameBytes, 3);
+  return buf;
+}
+function encodeViewport(camX, camY, viewW, viewH) {
+  const buf = new ArrayBuffer(21);
+  const view = new DataView(buf);
+  view.setUint8(0, OP.VIEWPORT);
+  view.setBigInt64(1, camX, false);
+  view.setBigInt64(9, camY, false);
+  view.setUint16(17, viewW, false);
+  view.setUint16(19, viewH, false);
+  return buf;
+}
+function encodeShape(tool, x0, y0, x1, y1, r, g, b, size = 1) {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
+  const buf = new ArrayBuffer(26);
+  const view = new DataView(buf);
+  view.setUint8(0, OP.SHAPE);
+  view.setUint8(1, tool);
+  view.setBigInt64(2, x0, false);
+  view.setBigInt64(10, y0, false);
+  view.setInt16(18, dx, false);
+  view.setInt16(20, dy, false);
+  view.setUint8(22, r);
+  view.setUint8(23, g);
+  view.setUint8(24, b);
+  view.setUint8(25, size);
+  return buf;
+}
+function encodeStroke(size, r, g, b, baseX, baseY, points) {
+  const buf = new ArrayBuffer(23 + points.length * 4);
+  const view = new DataView(buf);
+  view.setUint8(0, OP.STROKE);
+  view.setUint8(1, size);
+  view.setUint8(2, r);
+  view.setUint8(3, g);
+  view.setUint8(4, b);
+  view.setBigInt64(5, baseX, false);
+  view.setBigInt64(13, baseY, false);
+  view.setUint16(21, points.length, false);
+  let off = 23;
+  for (const pt of points) {
+    view.setInt16(off, pt.dx, false);
+    view.setInt16(off + 2, pt.dy, false);
+    off += 4;
+  }
+  return buf;
+}
+function encodeChatSend(msg) {
+  const msgBytes = encoder.encode(msg);
+  const buf = new ArrayBuffer(3 + msgBytes.length);
+  const view = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  view.setUint8(0, OP.CHAT_SEND);
+  view.setUint16(1, msgBytes.length, false);
+  u8.set(msgBytes, 3);
+  return buf;
+}
+function encodeCursor(dx, dy, r, g, b) {
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  view.setUint8(0, OP.CURSOR);
+  view.setInt16(1, dx, false);
+  view.setInt16(3, dy, false);
+  view.setUint8(5, r);
+  view.setUint8(6, g);
+  view.setUint8(7, b);
+  return buf;
+}
+function decodeChatEntry(view, bytes, offset) {
+  const id = view.getBigInt64(offset, false);
+  const createdAt = view.getBigInt64(offset + 8, false);
+  const x = view.getBigInt64(offset + 16, false);
+  const y = view.getBigInt64(offset + 24, false);
+  let [username, off] = readU16String(view, bytes, offset + 32);
+  let message;
+  [message, off] = readU16String(view, bytes, off);
+  return [{ id, createdAt: Number(createdAt), x, y, username, message }, off];
+}
+function decodeMessage(buffer) {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 1) throw new Error("empty binary frame");
+  const view = new DataView(buffer);
+  const op = view.getUint8(0);
+  switch (op) {
+    case OP.WELCOME: {
+      const clientId = view.getUint32(1, false);
+      const maxViewW = view.getUint16(5, false);
+      const maxViewH = view.getUint16(7, false);
+      const chunkSize = view.getUint16(9, false);
+      const regionSize = view.getUint16(11, false);
+      const [username] = readU16String(view, bytes, 13);
+      return { op, clientId, maxViewW, maxViewH, chunkSize, regionSize, username };
+    }
+    case OP.CHUNK_PNG: {
+      const cx = view.getBigInt64(1, false);
+      const cy = view.getBigInt64(9, false);
+      const version = view.getBigUint64(17, false);
+      const png = bytes.subarray(25);
+      return { op, cx, cy, version, png };
+    }
+    case OP.PIXEL_BATCH_BROADCAST: {
+      const baseX = view.getBigInt64(1, false);
+      const baseY = view.getBigInt64(9, false);
+      const count = view.getUint16(17, false);
+      const pixels = new Array(count);
+      let off = 19;
+      for (let i = 0; i < count; i++) {
+        pixels[i] = {
+          dx: view.getInt16(off, false),
+          dy: view.getInt16(off + 2, false),
+          r: view.getUint8(off + 4),
+          g: view.getUint8(off + 5),
+          b: view.getUint8(off + 6)
+        };
+        off += 7;
+      }
+      return { op, baseX, baseY, pixels };
+    }
+    case OP.SHAPE_BROADCAST: {
+      const x0 = view.getBigInt64(2, false);
+      const y0 = view.getBigInt64(10, false);
+      const dx = BigInt(view.getInt16(18, false));
+      const dy = BigInt(view.getInt16(20, false));
+      return {
+        op,
+        tool: view.getUint8(1),
+        x0,
+        y0,
+        x1: x0 + dx,
+        y1: y0 + dy,
+        r: view.getUint8(22),
+        g: view.getUint8(23),
+        b: view.getUint8(24),
+        size: view.getUint8(25)
+      };
+    }
+    case OP.STROKE_BROADCAST: {
+      const size = view.getUint8(1);
+      const r = view.getUint8(2);
+      const g = view.getUint8(3);
+      const b = view.getUint8(4);
+      const baseX = view.getBigInt64(5, false);
+      const baseY = view.getBigInt64(13, false);
+      const count = view.getUint16(21, false);
+      const points = new Array(count);
+      let off = 23;
+      for (let i = 0; i < count; i++) {
+        points[i] = {
+          dx: view.getInt16(off, false),
+          dy: view.getInt16(off + 2, false)
+        };
+        off += 4;
+      }
+      return { op, size, r, g, b, baseX, baseY, points };
+    }
+    case OP.CHUNK_SPARSE: {
+      const cx = view.getBigInt64(1, false);
+      const cy = view.getBigInt64(9, false);
+      const version = view.getBigUint64(17, false);
+      const count = view.getUint16(25, false);
+      const pixels = new Array(count);
+      let off = 27;
+      for (let i = 0; i < count; i++) {
+        pixels[i] = {
+          lx: bytes[off],
+          ly: bytes[off + 1],
+          r: bytes[off + 2],
+          g: bytes[off + 3],
+          b: bytes[off + 4]
+        };
+        off += 5;
+      }
+      return { op, cx, cy, version, pixels };
+    }
+    case OP.CHAT_MSG: {
+      const [entry] = decodeChatEntry(view, bytes, 1);
+      return { op, entry };
+    }
+    case OP.CHAT_HISTORY: {
+      const rx = view.getBigInt64(1, false);
+      const ry = view.getBigInt64(9, false);
+      const count = view.getUint16(17, false);
+      const entries = new Array(count);
+      let off = 19;
+      for (let i = 0; i < count; i++) {
+        [entries[i], off] = decodeChatEntry(view, bytes, off);
+      }
+      return { op, rx, ry, entries };
+    }
+    case OP.PRESENCE: {
+      return {
+        op,
+        nearbyCount: view.getUint32(1, false),
+        totalOnline: view.getUint32(5, false)
+      };
+    }
+    case OP.CURSOR_BROADCAST: {
+      const clientId = view.getUint32(1, false);
+      const x = view.getBigInt64(5, false);
+      const y = view.getBigInt64(13, false);
+      const r = view.getUint8(21);
+      const g = view.getUint8(22);
+      const b = view.getUint8(23);
+      const [username] = readU16String(view, bytes, 24);
+      return { op, clientId, x, y, r, g, b, username };
+    }
+    case OP.CURSOR_LEAVE: {
+      return { op, clientId: view.getUint32(1, false) };
+    }
+    case OP.ERROR: {
+      const [message] = readU16String(view, bytes, 1);
+      return { op, message };
+    }
+    default:
+      return { op: 0, rawOp: op };
+  }
+}
+
+// web/src/app.ts
+var PALETTE = [
+  "#000000",
+  "#1e293b",
+  "#475569",
+  "#94a3b8",
+  "#cbd5e1",
+  "#ffffff",
+  "#ef4444",
+  "#f97316",
+  "#f59e0b",
+  "#eab308",
+  "#84cc16",
+  "#22c55e",
+  "#10b981",
+  "#14b8a6",
+  "#06b6d4",
+  "#0ea5e9",
+  "#3b82f6",
+  "#6366f1",
+  "#8b5cf6",
+  "#a855f7",
+  "#d946ef",
+  "#ec4899",
+  "#f43f5e",
+  "#881337",
+  "#7c2d12",
+  "#78350f",
+  "#365314",
+  "#14532d",
+  "#164e63",
+  "#1e3a8a",
+  "#3b0764",
+  "#500724"
 ];
-
-const ZOOM_LEVELS = [1, 2, 4, 8, 16];
-const MAX_LOCAL_CHUNKS = 128;
-
-// DOM refs
-const stageFrame = document.getElementById('stage-frame');
-const pixelCanvas = document.getElementById('pixel-canvas');
-const overlayCanvas = document.getElementById('overlay-canvas');
-const pixelCtx = pixelCanvas.getContext('2d', { alpha: false });
-const overlayCtx = overlayCanvas.getContext('2d');
-const toastEl = document.getElementById('toast');
-
-const locationLabel = document.getElementById('location-label');
-const connDot = document.getElementById('conn-dot');
-const presenceText = document.getElementById('presence-text');
-const usernameLabel = document.getElementById('username-label');
-const zoomLabel = document.getElementById('zoom-label');
-const telCursor = document.getElementById('tel-cursor');
-const telView = document.getElementById('tel-view');
-const telChunk = document.getElementById('tel-chunk');
-const telRegion = document.getElementById('tel-region');
-const chatRegionLabel = document.getElementById('chat-region-label');
-
-const colorPicker = document.getElementById('color-picker');
-const colorHex = document.getElementById('color-hex');
-const paletteGrid = document.getElementById('palette-swatches');
-const optFill = document.getElementById('opt-fill');
-const optGrid = document.getElementById('opt-grid');
-
-const chatLog = document.getElementById('chat-log');
-const chatForm = document.getElementById('chat-form');
-const chatInput = document.getElementById('chat-input');
-const recentBookmarksEl = document.getElementById('recent-bookmarks');
-
-// Dialog refs
-const userDialog = document.getElementById('user-dialog');
-const userForm = document.getElementById('user-form');
-const inputUsername = document.getElementById('input-username');
-
-const jumpDialog = document.getElementById('jump-dialog');
-const jumpForm = document.getElementById('jump-form');
-const inputHashtag = document.getElementById('input-hashtag');
-const hashtagPreview = document.getElementById('hashtag-preview');
-const inputJumpX = document.getElementById('input-jump-x');
-const inputJumpY = document.getElementById('input-jump-y');
-const jumpError = document.getElementById('jump-error');
-
-const exportDialog = document.getElementById('export-dialog');
-const exportForm = document.getElementById('export-form');
-const inputExpX = document.getElementById('input-exp-x');
-const inputExpY = document.getElementById('input-exp-y');
-const inputExpW = document.getElementById('input-exp-w');
-const inputExpH = document.getElementById('input-exp-h');
-const exportError = document.getElementById('export-error');
-const exportPreviewImg = document.getElementById('export-preview-img');
-const exportPlaceholder = document.getElementById('export-preview-placeholder');
-
-// Application state
-const state = {
-  username: (localStorage.getItem('pixelparty_username') || '').trim() || 'Artist',
+var ZOOM_LEVELS = [1, 2, 4, 8, 16];
+var MAX_LOCAL_CHUNKS = 128;
+function byId(id) {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`missing DOM element #${id}`);
+  return el;
+}
+function mustContext2D(canvas, opts) {
+  const ctx = canvas.getContext("2d", opts);
+  if (!ctx) throw new Error("2D canvas context unavailable");
+  return ctx;
+}
+var stageFrame = byId("stage-frame");
+var pixelCanvas = byId("pixel-canvas");
+var overlayCanvas = byId("overlay-canvas");
+var pixelCtx = mustContext2D(pixelCanvas, { alpha: false });
+var overlayCtx = mustContext2D(overlayCanvas);
+var toastEl = byId("toast");
+var locationLabel = byId("location-label");
+var connDot = byId("conn-dot");
+var presenceText = byId("presence-text");
+var usernameLabel = byId("username-label");
+var zoomLabel = byId("zoom-label");
+var telCursor = byId("tel-cursor");
+var telView = byId("tel-view");
+var telChunk = byId("tel-chunk");
+var telRegion = byId("tel-region");
+var chatRegionLabel = byId("chat-region-label");
+var colorPicker = byId("color-picker");
+var colorHex = byId("color-hex");
+var paletteGrid = byId("palette-swatches");
+var optFill = byId("opt-fill");
+var optGrid = byId("opt-grid");
+var chatLog = byId("chat-log");
+var chatForm = byId("chat-form");
+var chatInput = byId("chat-input");
+var recentBookmarksEl = byId("recent-bookmarks");
+var userDialog = byId("user-dialog");
+var userForm = byId("user-form");
+var inputUsername = byId("input-username");
+var jumpDialog = byId("jump-dialog");
+var jumpForm = byId("jump-form");
+var inputHashtag = byId("input-hashtag");
+var hashtagPreview = byId("hashtag-preview");
+var inputJumpX = byId("input-jump-x");
+var inputJumpY = byId("input-jump-y");
+var jumpError = byId("jump-error");
+var exportDialog = byId("export-dialog");
+var exportForm = byId("export-form");
+var inputExpX = byId("input-exp-x");
+var inputExpY = byId("input-exp-y");
+var inputExpW = byId("input-exp-w");
+var inputExpH = byId("input-exp-h");
+var exportError = byId("export-error");
+var exportPreviewImg = byId("export-preview-img");
+var exportPlaceholder = byId("export-preview-placeholder");
+var state = {
+  username: (localStorage.getItem("pixelparty_username") || "").trim() || "Artist",
   clientId: 0,
+  nearbyCount: 1,
   camX: -50n,
   camY: -37n,
   syncedCamX: -50n,
   syncedCamY: -37n,
-  zoomIdx: 3, // 8x
+  zoomIdx: 3,
+  // 8x
   stageW: MAX_VIEWPORT_W,
   stageH: MAX_VIEWPORT_H,
   viewW: 100,
   viewH: 75,
-  tool: 'pencil',
+  tool: "pencil",
   brushSize: 1,
   rgb: { r: 30, g: 41, b: 59 },
-  activeTag: '',
-  bookmarkCenter: null, // { x: BigInt, y: BigInt }
+  activeTag: "",
+  bookmarkCenter: null,
   hoverWX: 0n,
   hoverWY: 0n,
   spaceHeld: false,
   shiftHeld: false,
   dragging: false,
-  dragMode: '', // 'draw' | 'shape' | 'pan' | 'export'
+  dragMode: "",
   dragStartWX: 0n,
   dragStartWY: 0n,
   dragEndWX: 0n,
@@ -131,96 +875,83 @@ const state = {
   panOriginClientY: 0,
   panOriginCamX: 0n,
   panOriginCamY: 0n,
-  activePointerId: null,
+  activePointerId: null
 };
-
-const chunkCache = new Map(); // key "cx,cy" -> { cx, cy, canvas, ctx, version }
-let pendingStroke = null; // { size, r, g, b, pts: [[BigInt, BigInt]] }
-const remoteCursors = new Map(); // clientId -> { clientId, x, y, r, g, b, username, seenAt }
-
-let ws = null;
-let reconnectDelayMs = 500;
-let viewportSendTimer = null;
-let flushFrameScheduled = false;
-let renderScheduled = false;
-let lastCursorSentAt = 0;
-let toastTimer = null;
-let exportPreviewURL = '';
-
-// Reusable 1x1 ImageData for fast pixel writes.
-const tmpPixelCanvas = document.createElement('canvas');
+var chunkCache = /* @__PURE__ */ new Map();
+var pendingStroke = null;
+var remoteCursors = /* @__PURE__ */ new Map();
+var ws = null;
+var hasConnectedOnce = false;
+var pendingHelloName = null;
+var reconnectDelayMs = 500;
+var viewportSendTimer = null;
+var flushFrameScheduled = false;
+var renderScheduled = false;
+var lastCursorSentAt = 0;
+var toastTimer = null;
+var exportPreviewURL = "";
+var tmpPixelCanvas = document.createElement("canvas");
 tmpPixelCanvas.width = 1;
 tmpPixelCanvas.height = 1;
-const tmpPixelCtx = tmpPixelCanvas.getContext('2d');
-const tmpPixelImg = tmpPixelCtx.createImageData(1, 1);
-
+var tmpPixelCtx = mustContext2D(tmpPixelCanvas);
+var tmpPixelImg = tmpPixelCtx.createImageData(1, 1);
 function showToast(msg) {
   toastEl.textContent = msg;
   toastEl.hidden = false;
-  clearTimeout(toastTimer);
+  if (toastTimer !== null) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastEl.hidden = true;
   }, 2400);
 }
-
-// --- Progressive enhancement fallbacks per modern-web-guidance ---
 function initDialogFallbacks() {
-  if (!('closedBy' in HTMLDialogElement.prototype)) {
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
     const outside = (e, dialog) => {
       const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
     for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
       let pressedOutside = false;
-      dlg.addEventListener('pointerdown', (e) => {
+      dlg.addEventListener("pointerdown", (e) => {
         pressedOutside = outside(e, dlg);
       });
-      dlg.addEventListener('pointerup', (e) => {
+      dlg.addEventListener("pointerup", (e) => {
         if (pressedOutside && outside(e, dlg)) dlg.close();
         pressedOutside = false;
       });
     }
   }
-
-  if (!('commandForElement' in HTMLButtonElement.prototype)) {
-    document.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[commandfor][command]');
+  if (!("commandForElement" in HTMLButtonElement.prototype)) {
+    document.addEventListener("click", (e) => {
+      if (!(e.target instanceof Element)) return;
+      const btn = e.target.closest("button[commandfor][command]");
       if (!btn) return;
-      const target = document.getElementById(btn.getAttribute('commandfor'));
-      if (!target) return;
-      const cmd = btn.getAttribute('command');
-      if (cmd === 'show-modal' && typeof target.showModal === 'function') {
+      const targetId = btn.getAttribute("commandfor");
+      if (!targetId) return;
+      const target = document.getElementById(targetId);
+      if (!(target instanceof HTMLDialogElement)) return;
+      const cmd = btn.getAttribute("command");
+      if (cmd === "show-modal") {
         target.showModal();
-      } else if (cmd === 'close' && typeof target.close === 'function') {
+      } else if (cmd === "close") {
         target.close();
       }
     });
   }
-
-  for (const dlg of document.querySelectorAll('dialog')) {
-    dlg.addEventListener('close', () => {
-      dlg.returnValue = '';
+  for (const dlg of document.querySelectorAll("dialog")) {
+    dlg.addEventListener("close", () => {
+      dlg.returnValue = "";
     });
   }
 }
-
-// --- Color helpers ---
 function hexToRgb(hex) {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return null;
   const n = parseInt(m[1], 16);
-  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  return { r: n >> 16 & 255, g: n >> 8 & 255, b: n & 255 };
 }
-
 function rgbToHex(r, g, b) {
-  return (
-    '#' +
-    [r, g, b]
-      .map((v) => v.toString(16).padStart(2, '0'))
-      .join('')
-  );
+  return "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
 }
-
 function setColor(hex) {
   const parsed = hexToRgb(hex);
   if (!parsed) return false;
@@ -228,51 +959,45 @@ function setColor(hex) {
   const norm = rgbToHex(parsed.r, parsed.g, parsed.b);
   colorPicker.value = norm;
   colorHex.value = norm;
-  for (const btn of paletteGrid.querySelectorAll('.swatch')) {
-    btn.classList.toggle('is-selected', btn.dataset.hex === norm);
+  for (const btn of paletteGrid.querySelectorAll(".swatch")) {
+    btn.classList.toggle("is-selected", btn.dataset.hex === norm);
   }
   return true;
 }
-
 function buildPalette() {
   for (const hex of PALETTE) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'swatch';
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "swatch";
     btn.style.backgroundColor = hex;
     btn.dataset.hex = hex;
     btn.title = hex;
-    btn.setAttribute('aria-label', `Color ${hex}`);
-    btn.addEventListener('click', () => {
+    btn.setAttribute("aria-label", `Color ${hex}`);
+    btn.addEventListener("click", () => {
       setColor(hex);
-      if (state.tool === 'eraser' || state.tool === 'eyedropper' || state.tool === 'pan') {
-        selectTool('pencil');
+      if (state.tool === "eraser" || state.tool === "eyedropper" || state.tool === "pan") {
+        selectTool("pencil");
       }
     });
     paletteGrid.appendChild(btn);
   }
-  setColor('#1e293b');
+  setColor("#1e293b");
 }
-
-// --- Coordinate & Chunk cache ---
 function currentZoom() {
   return ZOOM_LEVELS[state.zoomIdx];
 }
-
 function clampCamX(x) {
   let bx = clampWorld(x);
   const limit = MAX_WORLD - BigInt(state.viewW) + 1n;
   if (bx > limit) bx = limit;
   return bx;
 }
-
 function clampCamY(y) {
   let by = clampWorld(y);
   const limit = MAX_WORLD - BigInt(state.viewH) + 1n;
   if (by > limit) by = limit;
   return by;
 }
-
 function updateViewportDimensions() {
   const rect = stageFrame.getBoundingClientRect();
   const w = Math.max(240, Math.min(MAX_VIEWPORT_W, Math.round(rect.width) || MAX_VIEWPORT_W));
@@ -285,64 +1010,53 @@ function updateViewportDimensions() {
     overlayCanvas.width = w;
     overlayCanvas.height = h;
   }
-
   const z = currentZoom();
   state.viewW = Math.min(MAX_VIEWPORT_W, Math.ceil(w / z));
   state.viewH = Math.min(MAX_VIEWPORT_H, Math.ceil(h / z));
   state.camX = clampCamX(state.camX);
   state.camY = clampCamY(state.camY);
-
-  zoomLabel.textContent = `${z}×`;
-  telView.textContent = `${state.viewW}×${state.viewH}`;
+  zoomLabel.textContent = `${z}\xD7`;
+  telView.textContent = `${state.viewW}\xD7${state.viewH}`;
   updateTelemetry();
   scheduleRender();
   scheduleViewportSync();
 }
-
 function centerCameraOn(wx, wy, syncNow = true) {
-  const bx = BigInt(wx);
-  const by = BigInt(wy);
-  state.camX = clampCamX(bx - BigInt(Math.floor(state.viewW / 2)));
-  state.camY = clampCamY(by - BigInt(Math.floor(state.viewH / 2)));
-  state.hoverWX = bx;
-  state.hoverWY = by;
+  state.camX = clampCamX(wx - BigInt(Math.floor(state.viewW / 2)));
+  state.camY = clampCamY(wy - BigInt(Math.floor(state.viewH / 2)));
+  state.hoverWX = wx;
+  state.hoverWY = wy;
   updateTelemetry();
   scheduleRender();
   if (syncNow) sendViewportNow();
   else scheduleViewportSync();
 }
-
 function chunkKey(cx, cy) {
   return `${cx},${cy}`;
 }
-
 function getOrCreateChunk(cx, cy) {
   const key = chunkKey(cx, cy);
-  let entry = chunkCache.get(key);
-  if (entry) {
-    // Refresh LRU order
+  const existing = chunkCache.get(key);
+  if (existing) {
     chunkCache.delete(key);
-    chunkCache.set(key, entry);
-    return entry;
+    chunkCache.set(key, existing);
+    return existing;
   }
-
-  const canvas = document.createElement('canvas');
+  const canvas = document.createElement("canvas");
   canvas.width = CHUNK_SIZE;
   canvas.height = CHUNK_SIZE;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.fillStyle = '#ffffff';
+  const ctx = mustContext2D(canvas, { willReadFrequently: true });
+  ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, CHUNK_SIZE, CHUNK_SIZE);
-
-  entry = { cx, cy, canvas, ctx, version: 0n };
+  const entry = { cx, cy, canvas, ctx, version: 0n };
   chunkCache.set(key, entry);
-
   while (chunkCache.size > MAX_LOCAL_CHUNKS) {
     const oldestKey = chunkCache.keys().next().value;
-    chunkCache.delete(oldestKey);
+    if (oldestKey !== void 0) chunkCache.delete(oldestKey);
+    else break;
   }
   return entry;
 }
-
 function setPixelInChunk(wx, wy, r, g, b) {
   const cx = chunkOf(wx);
   const cy = chunkOf(wy);
@@ -355,7 +1069,6 @@ function setPixelInChunk(wx, wy, r, g, b) {
   tmpPixelImg.data[3] = 255;
   entry.ctx.putImageData(tmpPixelImg, lx, ly);
 }
-
 function readPixelFromChunk(wx, wy) {
   const cx = chunkOf(wx);
   const cy = chunkOf(wy);
@@ -364,8 +1077,6 @@ function readPixelFromChunk(wx, wy) {
   const data = entry.ctx.getImageData(localOf(wx), localOf(wy), 1, 1).data;
   return { r: data[0], g: data[1], b: data[2] };
 }
-
-// --- Rendering ---
 function scheduleRender() {
   if (renderScheduled) return;
   renderScheduled = true;
@@ -374,21 +1085,17 @@ function scheduleRender() {
     renderAll();
   });
 }
-
 function renderAll() {
   const z = currentZoom();
   const w = pixelCanvas.width;
   const h = pixelCanvas.height;
-
-  pixelCtx.fillStyle = '#ffffff';
+  pixelCtx.fillStyle = "#ffffff";
   pixelCtx.fillRect(0, 0, w, h);
   pixelCtx.imageSmoothingEnabled = false;
-
   const minCX = chunkOf(state.camX);
   const maxCX = chunkOf(state.camX + BigInt(state.viewW - 1));
   const minCY = chunkOf(state.camY);
   const maxCY = chunkOf(state.camY + BigInt(state.viewH - 1));
-
   for (let cy = minCY; cy <= maxCY; cy++) {
     for (let cx = minCX; cx <= maxCX; cx++) {
       const entry = chunkCache.get(chunkKey(cx, cy));
@@ -398,10 +1105,8 @@ function renderAll() {
       pixelCtx.drawImage(entry.canvas, dx, dy, CHUNK_SIZE * z, CHUNK_SIZE * z);
     }
   }
-
-  // Subtle pixel grid when zoomed in >= 4x
   if (optGrid.checked && z >= 4) {
-    pixelCtx.strokeStyle = 'rgba(128, 128, 128, 0.16)';
+    pixelCtx.strokeStyle = "rgba(128, 128, 128, 0.16)";
     pixelCtx.lineWidth = 1;
     pixelCtx.beginPath();
     for (let x = 0; x <= w; x += z) {
@@ -416,29 +1121,24 @@ function renderAll() {
     }
     pixelCtx.stroke();
   }
-
   renderOverlay();
 }
-
 function worldToScreenRect(wx, wy) {
   const z = currentZoom();
   return {
     x: Number(wx - state.camX) * z,
     y: Number(wy - state.camY) * z,
-    size: z,
+    size: z
   };
 }
-
 function renderOverlay() {
   const w = overlayCanvas.width;
   const h = overlayCanvas.height;
   const z = currentZoom();
   overlayCtx.clearRect(0, 0, w, h);
-
-  // Shape or export box preview
-  if (state.dragging && state.dragMode === 'shape') {
+  if (state.dragging && state.dragMode === "shape") {
     const toolId = activeShapeToolId();
-    if (toolId) {
+    if (toolId !== 0) {
       const [ex, ey] = getConstrainedEnd();
       try {
         const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
@@ -450,10 +1150,9 @@ function renderOverlay() {
           overlayCtx.fillRect(sx, sy, z, z);
         }
       } catch {
-        // Ignore oversized ghost preview
       }
     }
-  } else if (state.dragging && state.dragMode === 'export') {
+  } else if (state.dragging && state.dragMode === "export") {
     const minX = state.dragStartWX < state.dragEndWX ? state.dragStartWX : state.dragEndWX;
     const maxX = state.dragStartWX < state.dragEndWX ? state.dragEndWX : state.dragStartWX;
     const minY = state.dragStartWY < state.dragEndWY ? state.dragStartWY : state.dragEndWY;
@@ -462,50 +1161,63 @@ function renderOverlay() {
     const sy = Number(minY - state.camY) * z;
     const sw = Number(maxX - minX + 1n) * z;
     const sh = Number(maxY - minY + 1n) * z;
-    overlayCtx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+    overlayCtx.fillStyle = "rgba(56, 189, 248, 0.16)";
     overlayCtx.fillRect(sx, sy, sw, sh);
-    overlayCtx.strokeStyle = '#38bdf8';
+    overlayCtx.strokeStyle = "#38bdf8";
     overlayCtx.lineWidth = 2;
     overlayCtx.strokeRect(sx + 1, sy + 1, Math.max(1, sw - 2), Math.max(1, sh - 2));
-  } else if (!state.dragging && (state.tool === 'pencil' || state.tool === 'eraser')) {
-    // Brush footprint outline
+  } else if (!state.dragging && (state.tool === "pencil" || state.tool === "eraser")) {
     const pts = brushDisk(state.hoverWX, state.hoverWY, state.brushSize);
-    overlayCtx.strokeStyle = state.tool === 'eraser' ? 'rgba(239,68,68,0.85)' : 'rgba(56,189,248,0.85)';
+    overlayCtx.strokeStyle = state.tool === "eraser" ? "rgba(239,68,68,0.85)" : "rgba(56,189,248,0.85)";
     overlayCtx.lineWidth = 1;
     for (const [px, py] of pts) {
       const r = worldToScreenRect(px, py);
       overlayCtx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(1, z - 1), Math.max(1, z - 1));
     }
   }
-
-  // Remote artist cursors
   const now = Date.now();
-  overlayCtx.font = '600 11px system-ui, sans-serif';
+  overlayCtx.font = "600 11px system-ui, sans-serif";
   for (const [id, cur] of remoteCursors.entries()) {
-    if (now - cur.seenAt > 8000) {
+    if (now - cur.seenAt > 8e3) {
       remoteCursors.delete(id);
       continue;
     }
     const sx = Number(cur.x - state.camX) * z;
     const sy = Number(cur.y - state.camY) * z;
     if (sx < -40 || sy < -40 || sx > w + 40 || sy > h + 40) continue;
-
     overlayCtx.fillStyle = `rgb(${cur.r}, ${cur.g}, ${cur.b})`;
-    overlayCtx.strokeStyle = '#ffffff';
+    overlayCtx.strokeStyle = "#ffffff";
     overlayCtx.lineWidth = 1.5;
     overlayCtx.fillRect(sx, sy, Math.max(4, z), Math.max(4, z));
     overlayCtx.strokeRect(sx, sy, Math.max(4, z), Math.max(4, z));
-
     const labelW = overlayCtx.measureText(cur.username).width + 10;
     const lx = Math.min(w - labelW - 4, sx + Math.max(6, z) + 4);
     const ly = Math.max(16, sy - 4);
-    overlayCtx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    overlayCtx.fillStyle = "rgba(15, 23, 42, 0.85)";
     overlayCtx.fillRect(lx, ly - 13, labelW, 16);
-    overlayCtx.fillStyle = '#f8fafc';
+    overlayCtx.fillStyle = "#f8fafc";
     overlayCtx.fillText(cur.username, lx + 5, ly - 1);
   }
 }
-
+function isNearActiveBookmark(centerX, centerY) {
+  if (!state.activeTag || !state.bookmarkCenter) return false;
+  const dx = centerX - state.bookmarkCenter.x;
+  const dy = centerY - state.bookmarkCenter.y;
+  return dx >= -256n && dx <= 256n && dy >= -256n && dy <= 256n;
+}
+function updateChatRegionBadge(centerX, centerY) {
+  const cx = centerX ?? state.camX + BigInt(Math.floor(state.viewW / 2));
+  const cy = centerY ?? state.camY + BigInt(Math.floor(state.viewH / 2));
+  const rx = regionOf(cx);
+  const ry = regionOf(cy);
+  const nearbySuffix = `${state.nearbyCount} nearby`;
+  if (isNearActiveBookmark(cx, cy)) {
+    chatRegionLabel.textContent = `#${state.activeTag} \xB7 ${nearbySuffix}`;
+  } else {
+    chatRegionLabel.textContent = `R(${rx}, ${ry}) \xB7 ${nearbySuffix}`;
+  }
+  chatRegionLabel.title = `Chat region (${rx}, ${ry})`;
+}
 function updateTelemetry() {
   telCursor.textContent = `${state.hoverWX}, ${state.hoverWY}`;
   const cx = chunkOf(state.hoverWX);
@@ -516,43 +1228,33 @@ function updateTelemetry() {
   const rx = regionOf(centerX);
   const ry = regionOf(centerY);
   telRegion.textContent = `${rx}, ${ry}`;
-  chatRegionLabel.textContent = `R(${rx}, ${ry})`;
-
-  if (state.activeTag && state.bookmarkCenter) {
-    const dx = centerX - state.bookmarkCenter.x;
-    const dy = centerY - state.bookmarkCenter.y;
-    if (dx >= -256n && dx <= 256n && dy >= -256n && dy <= 256n) {
-      locationLabel.textContent = `#${state.activeTag}`;
-      return;
-    }
+  updateChatRegionBadge(centerX, centerY);
+  if (isNearActiveBookmark(centerX, centerY)) {
+    locationLabel.textContent = `#${state.activeTag}`;
+    return;
   }
   locationLabel.textContent = `@${centerX}, ${centerY}`;
 }
-
-// --- WebSocket client ---
-let hasConnectedOnce = false;
-
 function connectWS() {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
-  socket.binaryType = 'arraybuffer';
+  socket.binaryType = "arraybuffer";
   ws = socket;
-
-  socket.addEventListener('open', () => {
+  socket.addEventListener("open", () => {
     if (ws !== socket) return;
     reconnectDelayMs = 500;
-    connDot.classList.remove('is-offline');
-    connDot.classList.add('is-online');
+    connDot.classList.remove("is-offline");
+    connDot.classList.add("is-online");
     if (hasConnectedOnce) {
       chunkCache.clear();
       scheduleRender();
     }
     hasConnectedOnce = true;
+    pendingHelloName = state.username;
     socket.send(encodeHello(state.username));
     sendViewportNow();
   });
-
-  socket.addEventListener('message', async (event) => {
+  socket.addEventListener("message", async (event) => {
     if (!(event.data instanceof ArrayBuffer)) return;
     let msg;
     try {
@@ -560,182 +1262,181 @@ function connectWS() {
     } catch {
       return;
     }
-
     switch (msg.op) {
       case OP.WELCOME:
-        state.clientId = msg.clientId;
-        state.username = msg.username;
-        usernameLabel.textContent = msg.username;
+        if ("clientId" in msg) {
+          state.clientId = msg.clientId;
+          if (pendingHelloName === null || msg.username === pendingHelloName || msg.username !== `Artist-${msg.clientId}`) {
+            state.username = msg.username;
+            usernameLabel.textContent = msg.username;
+            if (msg.username === pendingHelloName) {
+              pendingHelloName = null;
+            }
+          }
+        }
         break;
-
-      case OP.CHUNK_PNG: {
-        const entry = getOrCreateChunk(msg.cx, msg.cy);
-        if (msg.version <= entry.version) break;
-        entry.version = msg.version;
-        try {
-          const blob = new Blob([msg.png], { type: 'image/png' });
-          const bmp = await createImageBitmap(blob);
-          if (entry.version !== msg.version) {
+      case OP.CHUNK_PNG:
+        if ("png" in msg) {
+          const entry = getOrCreateChunk(msg.cx, msg.cy);
+          if (msg.version <= entry.version) break;
+          entry.version = msg.version;
+          try {
+            const copy = new Uint8Array(msg.png.byteLength);
+            copy.set(msg.png);
+            const blob = new Blob([copy.buffer], { type: "image/png" });
+            const bmp = await createImageBitmap(blob);
+            if (entry.version !== msg.version) {
+              bmp.close();
+              break;
+            }
+            entry.ctx.clearRect(0, 0, CHUNK_SIZE, CHUNK_SIZE);
+            entry.ctx.drawImage(bmp, 0, 0);
             bmp.close();
+            scheduleRender();
+          } catch {
+          }
+        }
+        break;
+      case OP.CHUNK_SPARSE:
+        if ("pixels" in msg && "cx" in msg) {
+          const entry = getOrCreateChunk(msg.cx, msg.cy);
+          if (msg.pixels.length === 0) {
+            entry.version = 0n;
+            entry.ctx.fillStyle = "#ffffff";
+            entry.ctx.fillRect(0, 0, CHUNK_SIZE, CHUNK_SIZE);
+            scheduleRender();
             break;
           }
-          entry.ctx.clearRect(0, 0, CHUNK_SIZE, CHUNK_SIZE);
-          entry.ctx.drawImage(bmp, 0, 0);
-          bmp.close();
+          if (msg.version <= entry.version) break;
+          entry.version = msg.version;
+          const imgData = entry.ctx.createImageData(CHUNK_SIZE, CHUNK_SIZE);
+          imgData.data.fill(255);
+          for (const px of msg.pixels) {
+            const off = (px.ly * CHUNK_SIZE + px.lx) * 4;
+            imgData.data[off] = px.r;
+            imgData.data[off + 1] = px.g;
+            imgData.data[off + 2] = px.b;
+            imgData.data[off + 3] = 255;
+          }
+          entry.ctx.putImageData(imgData, 0, 0);
           scheduleRender();
-        } catch {
-          // Ignore malformed image
         }
         break;
-      }
-
-      case OP.CHUNK_SPARSE: {
-        const entry = getOrCreateChunk(msg.cx, msg.cy);
-        if (msg.pixels.length === 0) {
-          entry.version = 0n;
-          entry.ctx.fillStyle = '#ffffff';
-          entry.ctx.fillRect(0, 0, CHUNK_SIZE, CHUNK_SIZE);
-          scheduleRender();
-          break;
-        }
-        if (msg.version <= entry.version) break;
-        entry.version = msg.version;
-        const imgData = entry.ctx.createImageData(CHUNK_SIZE, CHUNK_SIZE);
-        imgData.data.fill(255);
-        for (const px of msg.pixels) {
-          const off = (px.ly * CHUNK_SIZE + px.lx) * 4;
-          imgData.data[off] = px.r;
-          imgData.data[off + 1] = px.g;
-          imgData.data[off + 2] = px.b;
-          imgData.data[off + 3] = 255;
-        }
-        entry.ctx.putImageData(imgData, 0, 0);
-        scheduleRender();
-        break;
-      }
-
       case OP.PIXEL_BATCH_BROADCAST:
-        for (const p of msg.pixels) {
-          setPixelInChunk(msg.baseX + BigInt(p.dx), msg.baseY + BigInt(p.dy), p.r, p.g, p.b);
+        if ("pixels" in msg && "baseX" in msg) {
+          for (const p of msg.pixels) {
+            setPixelInChunk(msg.baseX + BigInt(p.dx), msg.baseY + BigInt(p.dy), p.r, p.g, p.b);
+          }
+          scheduleRender();
         }
-        scheduleRender();
         break;
-
       case OP.STROKE_BROADCAST:
-        try {
-          const pts = msg.points.map((d) => [msg.baseX + BigInt(d.dx), msg.baseY + BigInt(d.dy)]);
-          const pixels = rasterizeStroke(pts, msg.size);
-          for (const [px, py] of pixels) {
-            setPixelInChunk(px, py, msg.r, msg.g, msg.b);
+        if ("points" in msg && "size" in msg) {
+          try {
+            const pts = msg.points.map((d) => [msg.baseX + BigInt(d.dx), msg.baseY + BigInt(d.dy)]);
+            const pixels = rasterizeStroke(pts, msg.size);
+            for (const [px, py] of pixels) {
+              setPixelInChunk(px, py, msg.r, msg.g, msg.b);
+            }
+            scheduleRender();
+          } catch {
           }
-          scheduleRender();
-        } catch {
-          // Ignore invalid stroke broadcast
         }
         break;
-
       case OP.SHAPE_BROADCAST:
-        try {
-          const pts = rasterizeShape(msg.tool, msg.x0, msg.y0, msg.x1, msg.y1, msg.size);
-          for (const [px, py] of pts) {
-            setPixelInChunk(px, py, msg.r, msg.g, msg.b);
+        if ("tool" in msg) {
+          try {
+            const pts = rasterizeShape(msg.tool, msg.x0, msg.y0, msg.x1, msg.y1, msg.size);
+            for (const [px, py] of pts) {
+              setPixelInChunk(px, py, msg.r, msg.g, msg.b);
+            }
+            scheduleRender();
+          } catch {
           }
-          scheduleRender();
-        } catch {
-          // Ignore invalid shape broadcast
         }
         break;
-
       case OP.CHAT_HISTORY:
-        renderChatHistory(msg.entries);
+        if ("entries" in msg) renderChatHistory(msg.entries);
         break;
-
       case OP.CHAT_MSG:
-        appendChatEntry(msg.entry, true);
+        if ("entry" in msg) appendChatEntry(msg.entry, true);
         break;
-
       case OP.PRESENCE:
-        presenceText.textContent = `${msg.nearbyCount} nearby · ${msg.totalOnline} online`;
+        if ("nearbyCount" in msg) {
+          state.nearbyCount = msg.nearbyCount;
+          presenceText.textContent = `${msg.nearbyCount} nearby \xB7 ${msg.totalOnline} online`;
+          updateChatRegionBadge();
+        }
         break;
-
       case OP.CURSOR_BROADCAST:
-        if (msg.clientId !== state.clientId) {
+        if ("x" in msg && msg.clientId !== state.clientId) {
           remoteCursors.set(msg.clientId, { ...msg, seenAt: Date.now() });
           scheduleRender();
         }
         break;
-
       case OP.CURSOR_LEAVE:
-        if (remoteCursors.delete(msg.clientId)) {
-          scheduleRender();
+        if ("clientId" in msg && !("x" in msg)) {
+          if (remoteCursors.delete(msg.clientId)) {
+            scheduleRender();
+          }
         }
         break;
-
       case OP.ERROR:
-        showToast(msg.message);
+        if ("message" in msg) showToast(msg.message);
         break;
     }
   });
-
-  socket.addEventListener('close', () => {
+  socket.addEventListener("close", () => {
     if (ws !== socket) return;
     ws = null;
-    connDot.classList.remove('is-online');
-    connDot.classList.add('is-offline');
-    presenceText.textContent = 'Reconnecting...';
+    connDot.classList.remove("is-online");
+    connDot.classList.add("is-offline");
+    presenceText.textContent = "Reconnecting...";
     const delay = reconnectDelayMs;
-    reconnectDelayMs = Math.min(5000, Math.round(reconnectDelayMs * 1.5));
+    reconnectDelayMs = Math.min(5e3, Math.round(reconnectDelayMs * 1.5));
     setTimeout(connectWS, delay);
   });
 }
-
 function sendViewportNow() {
-  clearTimeout(viewportSendTimer);
-  viewportSendTimer = null;
+  if (viewportSendTimer !== null) {
+    clearTimeout(viewportSendTimer);
+    viewportSendTimer = null;
+  }
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   state.syncedCamX = state.camX;
   state.syncedCamY = state.camY;
   ws.send(encodeViewport(state.camX, state.camY, state.viewW, state.viewH));
 }
-
 function scheduleViewportSync() {
-  if (viewportSendTimer) return;
+  if (viewportSendTimer !== null) return;
   viewportSendTimer = setTimeout(() => {
     sendViewportNow();
   }, 65);
 }
-
-// --- Batching & Drawing ---
 function scheduleStrokeFlush() {
   if (flushFrameScheduled) return;
   flushFrameScheduled = true;
   requestAnimationFrame(() => {
     flushFrameScheduled = false;
-    if (state.dragging && state.dragMode === 'draw') {
+    if (state.dragging && state.dragMode === "draw") {
       flushPendingStroke(true);
     } else {
       flushPendingStroke(false);
     }
   });
 }
-
 function flushPendingStroke(keepLastAnchor = false) {
   if (!pendingStroke || pendingStroke.pts.length === 0) {
     pendingStroke = null;
     return;
   }
-
   const { size, r, g, b, pts } = pendingStroke;
   if (keepLastAnchor && pts.length === 1) {
-    // Wait until a second vertex arrives (or pointerup flushes a single-dot tap).
     return;
   }
-
   const anchor = keepLastAnchor ? pts[pts.length - 1] : null;
   pendingStroke = anchor ? { size, r, g, b, pts: [anchor] } : null;
-
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-
   let idx = 0;
   while (idx < pts.length) {
     const base = pts[idx];
@@ -744,20 +1445,18 @@ function flushPendingStroke(keepLastAnchor = false) {
       const p = pts[idx];
       const dx = Number(p[0] - base[0]);
       const dy = Number(p[1] - base[1]);
-      if (dx < -32000 || dx > 32000 || dy < -32000 || dy > 32000) break;
+      if (dx < -32e3 || dx > 32e3 || dy < -32e3 || dy > 32e3) break;
       deltas.push({ dx, dy });
       idx++;
     }
     if (deltas.length > 0) {
       ws.send(encodeStroke(size, r, g, b, base[0], base[1], deltas));
       if (idx < pts.length) {
-        // Overlap one vertex so split chunks stay seamlessly connected.
         idx--;
       }
     }
   }
 }
-
 function stampStrokeLocal(pts, size, color) {
   const pixels = rasterizeStroke(pts, size);
   for (const [px, py] of pixels) {
@@ -765,24 +1464,16 @@ function stampStrokeLocal(pts, size, color) {
   }
   scheduleRender();
 }
-
 function beginBrushStroke(wx, wy, color) {
   flushPendingStroke(false);
   stampStrokeLocal([[wx, wy]], state.brushSize, color);
   pendingStroke = { size: state.brushSize, r: color.r, g: color.g, b: color.b, pts: [[wx, wy]] };
   scheduleStrokeFlush();
 }
-
 function extendBrushStroke(x0, y0, x1, y1, color) {
   if (x0 === x1 && y0 === y1) return;
   stampStrokeLocal([[x0, y0], [x1, y1]], state.brushSize, color);
-  if (
-    !pendingStroke ||
-    pendingStroke.size !== state.brushSize ||
-    pendingStroke.r !== color.r ||
-    pendingStroke.g !== color.g ||
-    pendingStroke.b !== color.b
-  ) {
+  if (!pendingStroke || pendingStroke.size !== state.brushSize || pendingStroke.r !== color.r || pendingStroke.g !== color.g || pendingStroke.b !== color.b) {
     flushPendingStroke(false);
     pendingStroke = { size: state.brushSize, r: color.r, g: color.g, b: color.b, pts: [[x0, y0], [x1, y1]] };
   } else {
@@ -794,32 +1485,29 @@ function extendBrushStroke(x0, y0, x1, y1, color) {
     scheduleStrokeFlush();
   }
 }
-
 function activeShapeToolId() {
   const filled = optFill.checked;
   switch (state.tool) {
-    case 'line':
+    case "line":
       return TOOL.LINE;
-    case 'rect':
+    case "rect":
       return filled ? TOOL.RECT_FILLED : TOOL.RECT;
-    case 'circle':
+    case "circle":
       return filled ? TOOL.CIRCLE_FILLED : TOOL.CIRCLE;
     default:
       return 0;
   }
 }
-
 function getConstrainedEnd() {
   if (!state.shiftHeld) return [state.dragEndWX, state.dragEndWY];
-  if (state.tool === 'line') {
+  if (state.tool === "line") {
     return constrainLine45(state.dragStartWX, state.dragStartWY, state.dragEndWX, state.dragEndWY);
   }
-  if (state.tool === 'rect' || state.tool === 'circle') {
+  if (state.tool === "rect" || state.tool === "circle") {
     return constrainSquare(state.dragStartWX, state.dragStartWY, state.dragEndWX, state.dragEndWY);
   }
   return [state.dragEndWX, state.dragEndWY];
 }
-
 function screenToWorld(clientX, clientY) {
   const rect = pixelCanvas.getBoundingClientRect();
   const scaleX = pixelCanvas.width / Math.max(1, rect.width);
@@ -831,7 +1519,6 @@ function screenToWorld(clientX, clientY) {
   const wy = clampWorld(state.camY + BigInt(Math.floor(cy / z)));
   return [wx, wy];
 }
-
 function sendCursorPosition(wx, wy) {
   const now = performance.now();
   if (now - lastCursorSentAt < 75) return;
@@ -839,43 +1526,37 @@ function sendCursorPosition(wx, wy) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const dx = Number(wx - state.syncedCamX);
   const dy = Number(wy - state.syncedCamY);
-  if (dx < -32000 || dx > 32000 || dy < -32000 || dy > 32000) return;
+  if (dx < -32e3 || dx > 32e3 || dy < -32e3 || dy > 32e3) return;
   ws.send(encodeCursor(dx, dy, state.rgb.r, state.rgb.g, state.rgb.b));
 }
-
-// --- Canvas Pointer Events ---
-pixelCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
-
-pixelCanvas.addEventListener('pointerdown', (e) => {
+pixelCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+pixelCanvas.addEventListener("pointerdown", (e) => {
   if (state.activePointerId !== null) return;
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
   state.hoverWX = wx;
   state.hoverWY = wy;
   updateTelemetry();
-
-  const isPanButton = e.button === 1 || e.button === 2 || state.spaceHeld || state.tool === 'pan';
+  const isPanButton = e.button === 1 || e.button === 2 || state.spaceHeld || state.tool === "pan";
   if (isPanButton) {
     state.activePointerId = e.pointerId;
     pixelCanvas.setPointerCapture(e.pointerId);
     state.dragging = true;
-    state.dragMode = 'pan';
+    state.dragMode = "pan";
     state.panOriginClientX = e.clientX;
     state.panOriginClientY = e.clientY;
     state.panOriginCamX = state.camX;
     state.panOriginCamY = state.camY;
     return;
   }
-
   if (e.button !== 0) return;
-
-  if (e.altKey || state.tool === 'eyedropper') {
+  if (e.altKey || state.tool === "eyedropper") {
     const picked = readPixelFromChunk(wx, wy);
-    setColor(rgbToHex(picked.r, picked.g, picked.b));
-    showToast(`Picked ${rgbToHex(picked.r, picked.g, picked.b)}`);
-    if (state.tool === 'eyedropper') selectTool('pencil');
+    const hex = rgbToHex(picked.r, picked.g, picked.b);
+    setColor(hex);
+    showToast(`Picked ${hex}`);
+    if (state.tool === "eyedropper") selectTool("pencil");
     return;
   }
-
   state.activePointerId = e.pointerId;
   pixelCanvas.setPointerCapture(e.pointerId);
   state.dragging = true;
@@ -885,41 +1566,37 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
   state.dragEndWY = wy;
   state.lastDrawWX = wx;
   state.lastDrawWY = wy;
-
-  if (state.tool === 'pencil' || state.tool === 'eraser') {
-    state.dragMode = 'draw';
-    const col = state.tool === 'eraser' ? { r: 255, g: 255, b: 255 } : state.rgb;
+  if (state.tool === "pencil" || state.tool === "eraser") {
+    state.dragMode = "draw";
+    const col = state.tool === "eraser" ? { r: 255, g: 255, b: 255 } : state.rgb;
     beginBrushStroke(wx, wy, col);
-  } else if (state.tool === 'export-select') {
-    state.dragMode = 'export';
+  } else if (state.tool === "export-select") {
+    state.dragMode = "export";
     scheduleRender();
-  } else if (activeShapeToolId()) {
-    state.dragMode = 'shape';
+  } else if (activeShapeToolId() !== 0) {
+    state.dragMode = "shape";
     scheduleRender();
   }
 });
-
-pixelCanvas.addEventListener('pointermove', (e) => {
+pixelCanvas.addEventListener("pointermove", (e) => {
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
   state.hoverWX = wx;
   state.hoverWY = wy;
   updateTelemetry();
   sendCursorPosition(wx, wy);
-
   if (!state.dragging || e.pointerId !== state.activePointerId) {
-    if (state.tool === 'pencil' || state.tool === 'eraser') {
+    if (state.tool === "pencil" || state.tool === "eraser") {
       scheduleRender();
     }
     return;
   }
-
-  if (state.dragMode === 'pan') {
+  if (state.dragMode === "pan") {
     const z = currentZoom();
     const rect = pixelCanvas.getBoundingClientRect();
     const scaleX = pixelCanvas.width / Math.max(1, rect.width);
     const scaleY = pixelCanvas.height / Math.max(1, rect.height);
-    const dxWorld = Math.round(((e.clientX - state.panOriginClientX) * scaleX) / z);
-    const dyWorld = Math.round(((e.clientY - state.panOriginClientY) * scaleY) / z);
+    const dxWorld = Math.round((e.clientX - state.panOriginClientX) * scaleX / z);
+    const dyWorld = Math.round((e.clientY - state.panOriginClientY) * scaleY / z);
     state.camX = clampCamX(state.panOriginCamX - BigInt(dxWorld));
     state.camY = clampCamY(state.panOriginCamY - BigInt(dyWorld));
     updateTelemetry();
@@ -927,63 +1604,57 @@ pixelCanvas.addEventListener('pointermove', (e) => {
     scheduleViewportSync();
     return;
   }
-
-  if (state.dragMode === 'draw') {
-    const col = state.tool === 'eraser' ? { r: 255, g: 255, b: 255 } : state.rgb;
+  if (state.dragMode === "draw") {
+    const col = state.tool === "eraser" ? { r: 255, g: 255, b: 255 } : state.rgb;
     extendBrushStroke(state.lastDrawWX, state.lastDrawWY, wx, wy, col);
     state.lastDrawWX = wx;
     state.lastDrawWY = wy;
     return;
   }
-
   state.dragEndWX = wx;
   state.dragEndWY = wy;
   scheduleRender();
 });
-
 function finishPointerDrag(e) {
   if (!state.dragging || e.pointerId !== state.activePointerId) return;
   try {
     pixelCanvas.releasePointerCapture(e.pointerId);
   } catch {
-    // Ignore if already released
   }
   const mode = state.dragMode;
   state.dragging = false;
-  state.dragMode = '';
+  state.dragMode = "";
   state.activePointerId = null;
-
-  if (mode === 'draw') {
+  if (mode === "draw") {
     flushPendingStroke(false);
     return;
   }
-
-  if (mode === 'pan') {
+  if (mode === "pan") {
     sendViewportNow();
     return;
   }
-
-  if (mode === 'shape') {
+  if (mode === "shape") {
     const toolId = activeShapeToolId();
     const [ex, ey] = getConstrainedEnd();
-    if (toolId) {
+    if (toolId !== 0) {
       try {
         const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
         for (const [px, py] of pts) {
           setPixelInChunk(px, py, state.rgb.r, state.rgb.g, state.rgb.b);
         }
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(encodeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.rgb.r, state.rgb.g, state.rgb.b, state.brushSize));
+          ws.send(
+            encodeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.rgb.r, state.rgb.g, state.rgb.b, state.brushSize)
+          );
         }
       } catch (err) {
-        showToast(err.message || 'Shape too large');
+        showToast(err instanceof Error ? err.message : "Shape too large");
       }
     }
     scheduleRender();
     return;
   }
-
-  if (mode === 'export') {
+  if (mode === "export") {
     const minX = state.dragStartWX < state.dragEndWX ? state.dragStartWX : state.dragEndWX;
     const maxX = state.dragStartWX < state.dragEndWX ? state.dragEndWX : state.dragStartWX;
     const minY = state.dragStartWY < state.dragEndWY ? state.dragStartWY : state.dragEndWY;
@@ -991,25 +1662,20 @@ function finishPointerDrag(e) {
     const w = Math.min(MAX_EXPORT_W, Number(maxX - minX + 1n));
     const h = Math.min(MAX_EXPORT_H, Number(maxY - minY + 1n));
     openExportWithBounds(minX, minY, w, h);
-    selectTool('pencil');
+    selectTool("pencil");
     scheduleRender();
   }
 }
-
-pixelCanvas.addEventListener('pointerup', finishPointerDrag);
-pixelCanvas.addEventListener('pointercancel', finishPointerDrag);
-
+pixelCanvas.addEventListener("pointerup", finishPointerDrag);
+pixelCanvas.addEventListener("pointercancel", finishPointerDrag);
 pixelCanvas.addEventListener(
-  'wheel',
+  "wheel",
   (e) => {
     e.preventDefault();
     const [anchorX, anchorY] = screenToWorld(e.clientX, e.clientY);
     const oldZ = currentZoom();
-    const nextIdx = e.deltaY < 0
-      ? Math.min(ZOOM_LEVELS.length - 1, state.zoomIdx + 1)
-      : Math.max(0, state.zoomIdx - 1);
+    const nextIdx = e.deltaY < 0 ? Math.min(ZOOM_LEVELS.length - 1, state.zoomIdx + 1) : Math.max(0, state.zoomIdx - 1);
     if (nextIdx === state.zoomIdx) return;
-
     const fracX = Number(anchorX - state.camX) / Math.max(1, state.viewW);
     const fracY = Number(anchorY - state.camY) / Math.max(1, state.viewH);
     state.zoomIdx = nextIdx;
@@ -1019,8 +1685,8 @@ pixelCanvas.addEventListener(
     state.camX = clampCamX(anchorX - BigInt(Math.round(fracX * state.viewW)));
     state.camY = clampCamY(anchorY - BigInt(Math.round(fracY * state.viewH)));
     if (oldZ !== newZ) {
-      zoomLabel.textContent = `${newZ}×`;
-      telView.textContent = `${state.viewW}×${state.viewH}`;
+      zoomLabel.textContent = `${newZ}\xD7`;
+      telView.textContent = `${state.viewW}\xD7${state.viewH}`;
       updateTelemetry();
       scheduleRender();
       scheduleViewportSync();
@@ -1028,47 +1694,42 @@ pixelCanvas.addEventListener(
   },
   { passive: false }
 );
-
-// --- Tool & Brush UI ---
 function selectTool(toolName) {
   state.tool = toolName;
-  for (const btn of document.querySelectorAll('.tool-btn')) {
+  for (const btn of document.querySelectorAll(".tool-btn")) {
     const active = btn.dataset.tool === toolName;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
   }
-  pixelCanvas.style.cursor = toolName === 'pan' ? 'grab' : 'crosshair';
+  pixelCanvas.style.cursor = toolName === "pan" ? "grab" : "crosshair";
   scheduleRender();
 }
-
-for (const btn of document.querySelectorAll('.tool-btn')) {
-  btn.addEventListener('click', () => selectTool(btn.dataset.tool));
+for (const btn of document.querySelectorAll(".tool-btn")) {
+  btn.addEventListener("click", () => {
+    const tool = btn.dataset.tool;
+    if (tool) selectTool(tool);
+  });
 }
-
-for (const btn of document.querySelectorAll('.size-btn')) {
-  btn.addEventListener('click', () => {
-    state.brushSize = Number(btn.dataset.size);
-    for (const other of document.querySelectorAll('.size-btn')) {
+for (const btn of document.querySelectorAll(".size-btn")) {
+  btn.addEventListener("click", () => {
+    state.brushSize = Number(btn.dataset.size) || 1;
+    for (const other of document.querySelectorAll(".size-btn")) {
       const active = other === btn;
-      other.classList.toggle('is-active', active);
-      other.setAttribute('aria-pressed', active ? 'true' : 'false');
+      other.classList.toggle("is-active", active);
+      other.setAttribute("aria-pressed", active ? "true" : "false");
     }
     scheduleRender();
   });
 }
-
-colorPicker.addEventListener('input', () => setColor(colorPicker.value));
-colorHex.addEventListener('change', () => {
+colorPicker.addEventListener("input", () => setColor(colorPicker.value));
+colorHex.addEventListener("change", () => {
   if (!setColor(colorHex.value)) {
     colorHex.value = rgbToHex(state.rgb.r, state.rgb.g, state.rgb.b);
   }
 });
-
-optGrid.addEventListener('change', () => scheduleRender());
-
-document.getElementById('btn-zoom-in').addEventListener('click', () => stepZoom(1));
-document.getElementById('btn-zoom-out').addEventListener('click', () => stepZoom(-1));
-
+optGrid.addEventListener("change", () => scheduleRender());
+byId("btn-zoom-in").addEventListener("click", () => stepZoom(1));
+byId("btn-zoom-out").addEventListener("click", () => stepZoom(-1));
 function stepZoom(delta) {
   const nextIdx = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, state.zoomIdx + delta));
   if (nextIdx === state.zoomIdx) return;
@@ -1078,55 +1739,66 @@ function stepZoom(delta) {
   updateViewportDimensions();
   centerCameraOn(centerX, centerY, false);
 }
-
-// --- Keyboard Shortcuts ---
 function isTypingTarget(target) {
-  if (!target) return false;
+  if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+  return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
 }
-
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'Shift') {
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Shift") {
     state.shiftHeld = true;
-    if (state.dragging && state.dragMode === 'shape') scheduleRender();
+    if (state.dragging && state.dragMode === "shape") scheduleRender();
   }
-  if (isTypingTarget(e.target) || document.querySelector('dialog[open]')) return;
-
-  if (e.code === 'Space') {
+  if (isTypingTarget(e.target) || document.querySelector("dialog[open]")) return;
+  if (e.code === "Space") {
     e.preventDefault();
     state.spaceHeld = true;
-    pixelCanvas.style.cursor = 'grab';
+    pixelCanvas.style.cursor = "grab";
     return;
   }
-
   switch (e.key.toLowerCase()) {
-    case 'p': selectTool('pencil'); break;
-    case 'e': selectTool('eraser'); break;
-    case 'l': selectTool('line'); break;
-    case 'r': selectTool('rect'); break;
-    case 'c': selectTool('circle'); break;
-    case 'i': selectTool('eyedropper'); break;
-    case 'h': selectTool('pan'); break;
-    case 'x': selectTool('export-select'); break;
-    case '=':
-    case '+':
+    case "p":
+      selectTool("pencil");
+      break;
+    case "e":
+      selectTool("eraser");
+      break;
+    case "l":
+      selectTool("line");
+      break;
+    case "r":
+      selectTool("rect");
+      break;
+    case "c":
+      selectTool("circle");
+      break;
+    case "i":
+      selectTool("eyedropper");
+      break;
+    case "h":
+      selectTool("pan");
+      break;
+    case "x":
+      selectTool("export-select");
+      break;
+    case "=":
+    case "+":
       stepZoom(1);
       break;
-    case '-':
-    case '_':
+    case "-":
+    case "_":
       stepZoom(-1);
       break;
-    case 'arrowleft':
-    case 'arrowright':
-    case 'arrowup':
-    case 'arrowdown': {
+    case "arrowleft":
+    case "arrowright":
+    case "arrowup":
+    case "arrowdown": {
       e.preventDefault();
       const step = BigInt(Math.max(4, Math.floor(32 / currentZoom())));
-      if (e.key === 'ArrowLeft') state.camX = clampCamX(state.camX - step);
-      if (e.key === 'ArrowRight') state.camX = clampCamX(state.camX + step);
-      if (e.key === 'ArrowUp') state.camY = clampCamY(state.camY - step);
-      if (e.key === 'ArrowDown') state.camY = clampCamY(state.camY + step);
+      if (e.key === "ArrowLeft") state.camX = clampCamX(state.camX - step);
+      if (e.key === "ArrowRight") state.camX = clampCamX(state.camX + step);
+      if (e.key === "ArrowUp") state.camY = clampCamY(state.camY - step);
+      if (e.key === "ArrowDown") state.camY = clampCamY(state.camY + step);
       updateTelemetry();
       scheduleRender();
       scheduleViewportSync();
@@ -1134,65 +1806,54 @@ window.addEventListener('keydown', (e) => {
     }
   }
 });
-
-window.addEventListener('keyup', (e) => {
-  if (e.key === 'Shift') {
+window.addEventListener("keyup", (e) => {
+  if (e.key === "Shift") {
     state.shiftHeld = false;
-    if (state.dragging && state.dragMode === 'shape') scheduleRender();
+    if (state.dragging && state.dragMode === "shape") scheduleRender();
   }
-  if (e.code === 'Space') {
+  if (e.code === "Space") {
     state.spaceHeld = false;
-    pixelCanvas.style.cursor = state.tool === 'pan' ? 'grab' : 'crosshair';
+    pixelCanvas.style.cursor = state.tool === "pan" ? "grab" : "crosshair";
   }
 });
-
-// --- Regional Chat ---
 function formatTime(unixSec) {
   try {
-    return new Date(unixSec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return new Date(unixSec * 1e3).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   } catch {
-    return '';
+    return "";
   }
 }
-
 function createChatElement(entry) {
-  const wrap = document.createElement('div');
-  wrap.className = 'chat-entry';
-
-  const meta = document.createElement('div');
-  meta.className = 'chat-meta';
-
-  const userEl = document.createElement('span');
-  userEl.className = 'chat-user';
-  userEl.textContent = `${entry.username} · ${formatTime(entry.createdAt)}`;
-
-  const coordBtn = document.createElement('button');
-  coordBtn.type = 'button';
-  coordBtn.className = 'chat-coord-btn';
+  const wrap = document.createElement("div");
+  wrap.className = "chat-entry";
+  const meta = document.createElement("div");
+  meta.className = "chat-meta";
+  const userEl = document.createElement("span");
+  userEl.className = "chat-user";
+  userEl.textContent = `${entry.username} \xB7 ${formatTime(entry.createdAt)}`;
+  const coordBtn = document.createElement("button");
+  coordBtn.type = "button";
+  coordBtn.className = "chat-coord-btn";
   coordBtn.textContent = `(${entry.x}, ${entry.y})`;
-  coordBtn.title = 'Jump to message coordinates';
-  coordBtn.addEventListener('click', () => {
-    state.activeTag = '';
+  coordBtn.title = "Jump to message coordinates";
+  coordBtn.addEventListener("click", () => {
+    state.activeTag = "";
     state.bookmarkCenter = null;
-    history.replaceState(null, '', `#@${entry.x},${entry.y}`);
+    history.replaceState(null, "", `#@${entry.x},${entry.y}`);
     centerCameraOn(entry.x, entry.y, true);
   });
-
   meta.append(userEl, coordBtn);
-
-  const body = document.createElement('div');
+  const body = document.createElement("div");
   body.textContent = entry.message;
-
   wrap.append(meta, body);
   return wrap;
 }
-
 function renderChatHistory(entries) {
-  chatLog.textContent = '';
-  if (!entries || entries.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'hint';
-    empty.textContent = 'No messages in this 2048×2048 region yet.';
+  chatLog.textContent = "";
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "hint";
+    empty.textContent = "No messages in this 2048\xD72048 region yet.";
     chatLog.appendChild(empty);
     return;
   }
@@ -1201,84 +1862,75 @@ function renderChatHistory(entries) {
   }
   chatLog.scrollTop = chatLog.scrollHeight;
 }
-
 function appendChatEntry(entry, forceScroll = false) {
-  const placeholder = chatLog.querySelector('.hint');
+  const placeholder = chatLog.querySelector(".hint");
   if (placeholder) placeholder.remove();
   const nearBottom = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 48;
   chatLog.appendChild(createChatElement(entry));
   while (chatLog.children.length > 100) {
-    chatLog.firstElementChild.remove();
+    chatLog.firstElementChild?.remove();
   }
   if (forceScroll || nearBottom) {
     chatLog.scrollTop = chatLog.scrollHeight;
   }
 }
-
-chatInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && e.isComposing) {
+chatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.isComposing) {
     e.preventDefault();
   }
 });
-
-chatForm.addEventListener('submit', (e) => {
+chatForm.addEventListener("submit", (e) => {
   e.preventDefault();
   const text = chatInput.value.trim();
   if (!text) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
-    showToast('Offline — message not sent');
+    showToast("Offline \u2014 message not sent");
     return;
   }
   ws.send(encodeChatSend(text));
-  chatInput.value = '';
+  chatInput.value = "";
 });
-
-// --- Username Modal ---
 usernameLabel.textContent = state.username;
-document.getElementById('btn-username').addEventListener('click', () => {
+byId("btn-username").addEventListener("click", () => {
   inputUsername.value = state.username;
 });
-
-userForm.addEventListener('submit', (e) => {
+userForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  const clean = Array.from(inputUsername.value.trim()).slice(0, 24).join('').trim();
+  const clean = Array.from(inputUsername.value.trim()).slice(0, 24).join("").trim();
   if (!clean) return;
   state.username = clean;
-  localStorage.setItem('pixelparty_username', clean);
+  localStorage.setItem("pixelparty_username", clean);
   usernameLabel.textContent = clean;
   if (ws && ws.readyState === WebSocket.OPEN) {
+    pendingHelloName = clean;
     ws.send(encodeHello(clean));
   }
-  userDialog.close('saved');
+  userDialog.close("saved");
 });
-
-// --- Bookmarks & Hash Routing ---
 async function refreshBookmarks() {
   try {
-    const res = await fetch('/api/bookmarks');
+    const res = await fetch("/api/bookmarks");
     if (!res.ok) return;
     const list = await res.json();
-    recentBookmarksEl.textContent = '';
+    recentBookmarksEl.textContent = "";
     for (const bm of list) {
-      const li = document.createElement('li');
-      const a = document.createElement('a');
+      const li = document.createElement("li");
+      const a = document.createElement("a");
       a.href = `#${bm.tag}`;
       a.textContent = `#${bm.tag}`;
-      const visits = document.createElement('span');
-      visits.className = 'hint';
-      visits.textContent = `${bm.visits}×`;
+      const visits = document.createElement("span");
+      visits.className = "hint";
+      visits.textContent = `${bm.visits}\xD7`;
       li.append(a, visits);
       recentBookmarksEl.appendChild(li);
     }
   } catch {
-    // Ignore transient network errors
   }
 }
-
 async function applyHashLocation(rawHash) {
   const parsed = parseHashTarget(rawHash);
   if (!parsed) {
-    showToast('Invalid URL coordinate or bookmark');
+    showToast("Invalid URL coordinate or bookmark");
     return;
   }
   if (parsed.tag) {
@@ -1287,41 +1939,35 @@ async function applyHashLocation(rawHash) {
     centerCameraOn(parsed.x, parsed.y, true);
     try {
       await fetch(`/api/bookmark?tag=${encodeURIComponent(parsed.tag)}&visit=1`);
-      refreshBookmarks();
+      void refreshBookmarks();
     } catch {
-      // Ignore recording error
     }
   } else {
-    state.activeTag = parsed.isOrigin ? 'origin' : '';
+    state.activeTag = parsed.isOrigin ? "origin" : "";
     state.bookmarkCenter = parsed.isOrigin ? { x: 0n, y: 0n } : null;
     centerCameraOn(parsed.x, parsed.y, true);
   }
 }
-
-window.addEventListener('hashchange', () => {
-  applyHashLocation(window.location.hash);
+window.addEventListener("hashchange", () => {
+  void applyHashLocation(window.location.hash);
 });
-
-document.querySelector('.bookmarks-panel').addEventListener('click', (e) => {
+var bookmarksPanel = document.querySelector(".bookmarks-panel");
+bookmarksPanel?.addEventListener("click", (e) => {
+  if (!(e.target instanceof Element)) return;
   const link = e.target.closest('a[href^="#"]');
   if (!link) return;
-  const href = link.getAttribute('href') || '';
-  if (window.location.hash === href || (href === '#' && window.location.hash === '')) {
+  const href = link.getAttribute("href") || "";
+  if (window.location.hash === href || href === "#" && window.location.hash === "") {
     e.preventDefault();
-    applyHashLocation(href);
+    void applyHashLocation(href);
   }
 });
-
-document.getElementById('btn-copy-link').addEventListener('click', async () => {
+byId("btn-copy-link").addEventListener("click", async () => {
   const centerX = state.camX + BigInt(Math.floor(state.viewW / 2));
   const centerY = state.camY + BigInt(Math.floor(state.viewH / 2));
   let hash = `#@${centerX},${centerY}`;
-  if (state.activeTag && state.bookmarkCenter) {
-    const dx = centerX - state.bookmarkCenter.x;
-    const dy = centerY - state.bookmarkCenter.y;
-    if (dx >= -256n && dx <= 256n && dy >= -256n && dy <= 256n) {
-      hash = state.activeTag === 'origin' ? '#' : `#${state.activeTag}`;
-    }
+  if (isNearActiveBookmark(centerX, centerY)) {
+    hash = state.activeTag === "origin" ? "#" : `#${state.activeTag}`;
   }
   const url = `${window.location.origin}/${hash}`;
   try {
@@ -1332,68 +1978,60 @@ document.getElementById('btn-copy-link').addEventListener('click', async () => {
     showToast(`Updated URL to ${hash}`);
   }
 });
-
-// Jump modal preview & submit
-inputHashtag.addEventListener('input', () => {
+inputHashtag.addEventListener("input", () => {
   jumpError.hidden = true;
-  inputJumpX.removeAttribute('aria-invalid');
-  inputJumpY.removeAttribute('aria-invalid');
+  inputJumpX.removeAttribute("aria-invalid");
+  inputJumpY.removeAttribute("aria-invalid");
   const bm = hashBookmark(inputHashtag.value);
   if (!bm) {
-    hashtagPreview.textContent = 'Type a hashtag to preview its hashed 64-bit (X, Y) coordinates.';
+    hashtagPreview.textContent = "Type a hashtag to preview its hashed 64-bit (X, Y) coordinates.";
     return;
   }
-  hashtagPreview.textContent = `#${bm.tag} → (${bm.x}, ${bm.y})`;
+  hashtagPreview.textContent = `#${bm.tag} \u2192 (${bm.x}, ${bm.y})`;
   inputJumpX.value = bm.x.toString();
   inputJumpY.value = bm.y.toString();
 });
-
 for (const el of [inputJumpX, inputJumpY]) {
-  el.addEventListener('input', () => {
+  el.addEventListener("input", () => {
     jumpError.hidden = true;
-    el.removeAttribute('aria-invalid');
+    el.removeAttribute("aria-invalid");
   });
 }
-
-document.getElementById('btn-jump-origin').addEventListener('click', () => {
-  window.location.hash = '';
-  applyHashLocation('');
-  jumpDialog.close('origin');
+byId("btn-jump-origin").addEventListener("click", () => {
+  window.location.hash = "";
+  void applyHashLocation("");
+  jumpDialog.close("origin");
 });
-
 function navigateToHash(targetHash) {
   if (window.location.hash === targetHash) {
-    applyHashLocation(targetHash);
+    void applyHashLocation(targetHash);
     return;
   }
   window.location.hash = targetHash;
 }
-
-jumpForm.addEventListener('submit', (e) => {
+jumpForm.addEventListener("submit", (e) => {
   e.preventDefault();
   const rawTag = inputHashtag.value.trim();
   const bm = hashBookmark(rawTag);
   if (bm && (!inputJumpX.value.trim() || inputJumpX.value.trim() === bm.x.toString())) {
     navigateToHash(`#${bm.tag}`);
-    jumpDialog.close('tag');
+    jumpDialog.close("tag");
     return;
   }
   const xs = inputJumpX.value.trim();
   const ys = inputJumpY.value.trim();
   if (!/^-?\d+$/.test(xs) || !/^-?\d+$/.test(ys)) {
-    jumpError.textContent = 'Enter valid 64-bit signed integers for X and Y, or enter a hashtag.';
+    jumpError.textContent = "Enter valid 64-bit signed integers for X and Y, or enter a hashtag.";
     jumpError.hidden = false;
-    if (!/^-?\d+$/.test(xs)) inputJumpX.setAttribute('aria-invalid', 'true');
-    if (!/^-?\d+$/.test(ys)) inputJumpY.setAttribute('aria-invalid', 'true');
+    if (!/^-?\d+$/.test(xs)) inputJumpX.setAttribute("aria-invalid", "true");
+    if (!/^-?\d+$/.test(ys)) inputJumpY.setAttribute("aria-invalid", "true");
     return;
   }
   const x = clampWorld(BigInt(xs));
   const y = clampWorld(BigInt(ys));
   navigateToHash(`#@${x},${y}`);
-  jumpDialog.close('coords');
+  jumpDialog.close("coords");
 });
-
-// --- Export Modal ---
 function populateExportViewport() {
   inputExpX.value = state.camX.toString();
   inputExpY.value = state.camY.toString();
@@ -1401,7 +2039,6 @@ function populateExportViewport() {
   inputExpH.value = String(Math.min(MAX_EXPORT_H, state.viewH));
   exportError.hidden = true;
 }
-
 function openExportWithBounds(x, y, w, h) {
   inputExpX.value = x.toString();
   inputExpY.value = y.toString();
@@ -1409,61 +2046,58 @@ function openExportWithBounds(x, y, w, h) {
   inputExpH.value = String(h);
   exportError.hidden = true;
   exportDialog.showModal();
-  loadExportPreview();
+  void loadExportPreview();
 }
-
-document.getElementById('btn-export-open').addEventListener('click', () => {
+byId("btn-export-open").addEventListener("click", () => {
   if (!inputExpW.value) populateExportViewport();
   else {
     inputExpX.value = state.camX.toString();
     inputExpY.value = state.camY.toString();
   }
 });
-
-document.getElementById('btn-exp-viewport').addEventListener('click', populateExportViewport);
-document.getElementById('btn-exp-720').addEventListener('click', () => {
+byId("btn-exp-viewport").addEventListener("click", populateExportViewport);
+byId("btn-exp-720").addEventListener("click", () => {
   const cx = state.camX + BigInt(Math.floor(state.viewW / 2)) - 640n;
   const cy = state.camY + BigInt(Math.floor(state.viewH / 2)) - 360n;
   inputExpX.value = clampWorld(cx).toString();
   inputExpY.value = clampWorld(cy).toString();
-  inputExpW.value = '1280';
-  inputExpH.value = '720';
+  inputExpW.value = "1280";
+  inputExpH.value = "720";
 });
-document.getElementById('btn-exp-1080').addEventListener('click', () => {
+byId("btn-exp-1080").addEventListener("click", () => {
   const cx = state.camX + BigInt(Math.floor(state.viewW / 2)) - 960n;
   const cy = state.camY + BigInt(Math.floor(state.viewH / 2)) - 540n;
   inputExpX.value = clampWorld(cx).toString();
   inputExpY.value = clampWorld(cy).toString();
-  inputExpW.value = '1920';
-  inputExpH.value = '1080';
+  inputExpW.value = "1920";
+  inputExpH.value = "1080";
 });
-document.getElementById('btn-exp-select').addEventListener('click', () => {
-  exportDialog.close('select');
-  selectTool('export-select');
-  showToast('Drag across the canvas to select an export area');
+byId("btn-exp-select").addEventListener("click", () => {
+  exportDialog.close("select");
+  selectTool("export-select");
+  showToast("Drag across the canvas to select an export area");
 });
-
 function validateExportInputs() {
   const xs = inputExpX.value.trim();
   const ys = inputExpY.value.trim();
   const w = Number(inputExpW.value.trim());
   const h = Number(inputExpH.value.trim());
   for (const el of [inputExpX, inputExpY, inputExpW, inputExpH]) {
-    el.removeAttribute('aria-invalid');
+    el.removeAttribute("aria-invalid");
   }
   if (!/^-?\d+$/.test(xs) || !/^-?\d+$/.test(ys)) {
-    exportError.textContent = 'X and Y must be signed 64-bit integers.';
+    exportError.textContent = "X and Y must be signed 64-bit integers.";
     exportError.hidden = false;
     return null;
   }
   if (!Number.isInteger(w) || w < 1 || w > MAX_EXPORT_W) {
-    inputExpW.setAttribute('aria-invalid', 'true');
+    inputExpW.setAttribute("aria-invalid", "true");
     exportError.textContent = `Width must be between 1 and ${MAX_EXPORT_W}.`;
     exportError.hidden = false;
     return null;
   }
   if (!Number.isInteger(h) || h < 1 || h > MAX_EXPORT_H) {
-    inputExpH.setAttribute('aria-invalid', 'true');
+    inputExpH.setAttribute("aria-invalid", "true");
     exportError.textContent = `Height must be between 1 and ${MAX_EXPORT_H}.`;
     exportError.hidden = false;
     return null;
@@ -1471,7 +2105,6 @@ function validateExportInputs() {
   exportError.hidden = true;
   return { x: BigInt(xs), y: BigInt(ys), w, h };
 }
-
 async function loadExportPreview() {
   const params = validateExportInputs();
   if (!params) return;
@@ -1480,7 +2113,7 @@ async function loadExportPreview() {
     const res = await fetch(url);
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      exportError.textContent = data.error || 'Preview failed';
+      exportError.textContent = data.error || "Preview failed";
       exportError.hidden = false;
       return;
     }
@@ -1491,45 +2124,40 @@ async function loadExportPreview() {
     exportPreviewImg.hidden = false;
     exportPlaceholder.hidden = true;
   } catch {
-    exportError.textContent = 'Preview request failed';
+    exportError.textContent = "Preview request failed";
     exportError.hidden = false;
   }
 }
-
-document.getElementById('btn-exp-preview').addEventListener('click', loadExportPreview);
-
-exportForm.addEventListener('submit', (e) => {
+byId("btn-exp-preview").addEventListener("click", () => {
+  void loadExportPreview();
+});
+exportForm.addEventListener("submit", (e) => {
   e.preventDefault();
   const params = validateExportInputs();
   if (!params) return;
   const url = `/api/export?x=${params.x}&y=${params.y}&w=${params.w}&h=${params.h}`;
-  const a = document.createElement('a');
+  const a = document.createElement("a");
   a.href = url;
   a.download = `pixelparty_${params.x}_${params.y}_${params.w}x${params.h}.png`;
   document.body.appendChild(a);
   a.click();
   a.remove();
 });
-
-// --- Startup ---
 initDialogFallbacks();
 buildPalette();
-selectTool('pencil');
+selectTool("pencil");
 populateExportViewport();
-
-const ro = new ResizeObserver(() => updateViewportDimensions());
+var ro = new ResizeObserver(() => updateViewportDimensions());
 ro.observe(stageFrame);
 updateViewportDimensions();
-applyHashLocation(window.location.hash);
-refreshBookmarks();
+void applyHashLocation(window.location.hash);
+void refreshBookmarks();
 connectWS();
-
-if (!localStorage.getItem('pixelparty_username')) {
+if (!localStorage.getItem("pixelparty_username")) {
   inputUsername.value = state.username;
   userDialog.showModal();
 }
-
-// Periodically fade expired remote cursors cleanly.
 setInterval(() => {
   if (remoteCursors.size > 0) scheduleRender();
-}, 2000);
+}, 2e3);
+//# sourceMappingURL=app.js.map

@@ -11,6 +11,19 @@ export const GUARD_MARGIN = 1n << 20n;
 export const MIN_WORLD = -(1n << 63n) + GUARD_MARGIN;
 export const MAX_WORLD = ((1n << 63n) - 1n) - GUARD_MARGIN;
 
+export interface BookmarkResult {
+  tag: string;
+  x: bigint;
+  y: bigint;
+}
+
+export interface HashTarget {
+  x: bigint;
+  y: bigint;
+  tag: string;
+  isOrigin: boolean;
+}
+
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -27,11 +40,11 @@ const H_INIT = new Uint32Array([
   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ]);
 
-function rotr(x, n) {
+function rotr(x: number, n: number): number {
   return (x >>> n) | (x << (32 - n));
 }
 
-export function sha256Bytes(msg) {
+export function sha256Bytes(msg: Uint8Array): Uint8Array {
   const bitLen = BigInt(msg.length) * 8n;
   const padLen = ((msg.length + 9 + 63) >> 6) << 6;
   const buf = new Uint8Array(padLen);
@@ -53,7 +66,14 @@ export function sha256Bytes(msg) {
       W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
     }
 
-    let [a, b, c, d, e, f, g, h] = H;
+    let a = H[0];
+    let b = H[1];
+    let c = H[2];
+    let d = H[3];
+    let e = H[4];
+    let f = H[5];
+    let g = H[6];
+    let h = H[7];
     for (let i = 0; i < 64; i++) {
       const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
       const ch = (e & f) ^ ((~e) & g);
@@ -90,33 +110,33 @@ export function sha256Bytes(msg) {
   return out;
 }
 
-export function clampWorld(v) {
+export function clampWorld(v: bigint | number | string): bigint {
   const bv = BigInt(v);
   if (bv < MIN_WORLD) return MIN_WORLD;
   if (bv > MAX_WORLD) return MAX_WORLD;
   return bv;
 }
 
-export function chunkOf(v) {
-  return BigInt(v) >> CHUNK_SHIFT;
+export function chunkOf(v: bigint): bigint {
+  return v >> CHUNK_SHIFT;
 }
 
-export function localOf(v) {
-  return Number(BigInt(v) & CHUNK_MASK);
+export function localOf(v: bigint): number {
+  return Number(v & CHUNK_MASK);
 }
 
-export function chunkOrigin(c) {
-  return BigInt(c) << CHUNK_SHIFT;
+export function chunkOrigin(c: bigint): bigint {
+  return c << CHUNK_SHIFT;
 }
 
-export function regionOf(v) {
-  return BigInt(v) >> REGION_SHIFT;
+export function regionOf(v: bigint): bigint {
+  return v >> REGION_SHIFT;
 }
 
 const CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/;
 
-export function normalizeTag(raw) {
-  let s = String(raw ?? '').trim().replace(/^#+/, '').trim();
+export function normalizeTag(raw: string): string {
+  let s = raw.trim().replace(/^#+/, '').trim();
   if (!s || CONTROL_RE.test(s)) return '';
   s = s.toLowerCase();
   const runes = Array.from(s);
@@ -128,7 +148,7 @@ export function normalizeTag(raw) {
 
 const textEncoder = new TextEncoder();
 
-export function hashBookmark(raw) {
+export function hashBookmark(raw: string): BookmarkResult | null {
   const tag = normalizeTag(raw);
   if (!tag) return null;
   const sum = sha256Bytes(textEncoder.encode(tag));
@@ -138,8 +158,8 @@ export function hashBookmark(raw) {
   return { tag, x, y };
 }
 
-export function parseHashTarget(raw) {
-  let s = String(raw ?? '').trim().replace(/^#+/, '').trim();
+export function parseHashTarget(raw: string): HashTarget | null {
+  const s = raw.trim().replace(/^#+/, '').trim();
   if (!s) {
     return { x: 0n, y: 0n, tag: '', isOrigin: true };
   }

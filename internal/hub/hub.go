@@ -270,8 +270,8 @@ func (h *Hub) unregister(c *Client) {
 		for _, peer := range affected {
 			peer.enqueue(leaveFrame, nil)
 		}
-		h.broadcastPresenceForRegions([]coord.RegionKey{oldRegion})
 	}
+	h.broadcastPresence()
 	_ = c.conn.CloseNow()
 }
 
@@ -636,11 +636,7 @@ func (c *Client) handleViewport(ctx context.Context, data []byte) {
 			}
 		}
 
-		if hadViewport {
-			c.hub.broadcastPresenceForRegions([]coord.RegionKey{oldRegion, newRegion})
-		} else {
-			c.hub.broadcastPresenceForRegions([]coord.RegionKey{newRegion})
-		}
+		c.hub.broadcastPresence()
 	}
 }
 
@@ -990,25 +986,24 @@ func (h *Hub) collectNeighborhoodLocked(center coord.RegionKey, exclude *Client)
 	return out
 }
 
-func (h *Hub) broadcastPresenceForRegions(centers []coord.RegionKey) {
+func (h *Hub) broadcastPresence() {
 	h.mu.RLock()
 	total := uint32(len(h.clients))
-	dirty := make(map[*Client]coord.RegionKey)
-	for _, c := range centers {
-		for _, cl := range h.collectNeighborhoodLocked(c, nil) {
-			dirty[cl] = cl.region
-		}
-	}
+	targets := make(map[*Client]coord.RegionKey, len(h.clients))
 	counts := make(map[coord.RegionKey]uint32)
-	for _, rk := range dirty {
-		if _, ok := counts[rk]; ok {
+	for cl := range h.clients {
+		if !cl.hasViewport {
 			continue
 		}
-		counts[rk] = uint32(len(h.collectNeighborhoodLocked(rk, nil)))
+		rk := cl.region
+		targets[cl] = rk
+		if _, ok := counts[rk]; !ok {
+			counts[rk] = uint32(len(h.collectNeighborhoodLocked(rk, nil)))
+		}
 	}
 	h.mu.RUnlock()
 
-	for cl, rk := range dirty {
+	for cl, rk := range targets {
 		frame := protocol.EncodePresence(protocol.PresenceMsg{
 			NearbyCount: counts[rk],
 			TotalOnline: total,

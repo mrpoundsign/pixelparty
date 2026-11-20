@@ -1,4 +1,4 @@
-import { MAX_VIEWPORT_W, MAX_VIEWPORT_H, MIN_WORLD, MAX_WORLD } from './sha256.js';
+import { MAX_VIEWPORT_W, MAX_VIEWPORT_H, MIN_WORLD, MAX_WORLD } from './sha256.ts';
 
 export const MAX_BRUSH_SIZE = 8;
 export const MAX_STROKE_POINTS = 512;
@@ -9,24 +9,25 @@ export const TOOL = Object.freeze({
   RECT_FILLED: 3,
   CIRCLE: 4,
   CIRCLE_FILLED: 5,
-});
+} as const);
 
-export function rasterizeLine(x0, y0, x1, y1) {
-  const ox = BigInt(x0);
-  const oy = BigInt(y0);
-  const dx = Number(BigInt(x1) - ox);
-  const dy = Number(BigInt(y1) - oy);
+export type ToolId = (typeof TOOL)[keyof typeof TOOL];
+export type PointTuple = readonly [bigint, bigint];
+
+export function rasterizeLine(x0: bigint, y0: bigint, x1: bigint, y1: bigint): PointTuple[] {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
   const ax = Math.abs(dx);
   const ay = Math.abs(dy);
   const sx = dx < 0 ? -1 : 1;
   const sy = dy < 0 ? -1 : 1;
 
-  const pts = [];
+  const pts: PointTuple[] = [];
   let x = 0;
   let y = 0;
   let err = ax - ay;
   for (;;) {
-    pts.push([ox + BigInt(x), oy + BigInt(y)]);
+    pts.push([x0 + BigInt(x), y0 + BigInt(y)]);
     if (x === dx && y === dy) break;
     const e2 = 2 * err;
     if (e2 > -ay) {
@@ -41,15 +42,15 @@ export function rasterizeLine(x0, y0, x1, y1) {
   return pts;
 }
 
-export function rasterizeRect(x0, y0, x1, y1, filled = false) {
-  const minX = x0 < x1 ? BigInt(x0) : BigInt(x1);
-  const maxX = x0 < x1 ? BigInt(x1) : BigInt(x0);
-  const minY = y0 < y1 ? BigInt(y0) : BigInt(y1);
-  const maxY = y0 < y1 ? BigInt(y1) : BigInt(y0);
+export function rasterizeRect(x0: bigint, y0: bigint, x1: bigint, y1: bigint, filled = false): PointTuple[] {
+  const minX = x0 < x1 ? x0 : x1;
+  const maxX = x0 < x1 ? x1 : x0;
+  const minY = y0 < y1 ? y0 : y1;
+  const maxY = y0 < y1 ? y1 : y0;
   const w = Number(maxX - minX);
   const h = Number(maxY - minY);
 
-  const pts = [];
+  const pts: PointTuple[] = [];
   if (filled || w <= 1 || h <= 1) {
     for (let y = 0; y <= h; y++) {
       const wy = minY + BigInt(y);
@@ -75,11 +76,11 @@ export function rasterizeRect(x0, y0, x1, y1, filled = false) {
   return pts;
 }
 
-export function rasterizeEllipse(x0, y0, x1, y1, filled = false) {
-  const minX = x0 < x1 ? BigInt(x0) : BigInt(x1);
-  const maxX = x0 < x1 ? BigInt(x1) : BigInt(x0);
-  const minY = y0 < y1 ? BigInt(y0) : BigInt(y1);
-  const maxY = y0 < y1 ? BigInt(y1) : BigInt(y0);
+export function rasterizeEllipse(x0: bigint, y0: bigint, x1: bigint, y1: bigint, filled = false): PointTuple[] {
+  const minX = x0 < x1 ? x0 : x1;
+  const maxX = x0 < x1 ? x1 : x0;
+  const minY = y0 < y1 ? y0 : y1;
+  const maxY = y0 < y1 ? y1 : y0;
   const w = Number(maxX - minX);
   const h = Number(maxY - minY);
 
@@ -91,7 +92,7 @@ export function rasterizeEllipse(x0, y0, x1, y1, filled = false) {
   const right = new Int32Array(h + 1);
   const seen = new Uint8Array(h + 1);
 
-  const recordSpan = (sx0, sx1, sy) => {
+  const recordSpan = (sx0: number, sx1: number, sy: number): void => {
     if (sy < 0 || sy > h) return;
     if (sx0 < 0) sx0 = 0;
     if (sx1 > w) sx1 = w;
@@ -122,9 +123,9 @@ export function rasterizeEllipse(x0, y0, x1, y1, filled = false) {
   const a8 = 8 * a * a;
   const b8 = 8 * b * b;
 
-  const pts = [];
-  const outlineSeen = new Set();
-  const addOutline = (px, py) => {
+  const pts: PointTuple[] = [];
+  const outlineSeen = new Set<number>();
+  const addOutline = (px: number, py: number): void => {
     if (px < 0 || px > a || py < 0 || py > b) return;
     const key = py * (w + 1) + px;
     if (outlineSeen.has(key)) return;
@@ -175,7 +176,7 @@ export function rasterizeEllipse(x0, y0, x1, y1, filled = false) {
 
   if (!filled) return pts;
 
-  const filledPts = [];
+  const filledPts: PointTuple[] = [];
   for (let y = 0; y <= h; y++) {
     if (!seen[y]) continue;
     const wy = minY + BigInt(y);
@@ -186,15 +187,15 @@ export function rasterizeEllipse(x0, y0, x1, y1, filled = false) {
   return filledPts;
 }
 
-function brushOffsets(size) {
-  let s = Number(size) | 0;
+function brushOffsets(size: number): readonly (readonly [number, number])[] {
+  let s = size | 0;
   if (s <= 1) return [[0, 0]];
   if (s > MAX_BRUSH_SIZE) s = MAX_BRUSH_SIZE;
   const rLo = -Math.floor((s - 1) / 2);
   const rHi = Math.floor(s / 2);
   const sum = rLo + rHi;
   const s2 = s * s;
-  const offsets = [];
+  const offsets: [number, number][] = [];
   for (let dy = rLo; dy <= rHi; dy++) {
     const cy2 = 2 * dy - sum;
     for (let dx = rLo; dx <= rHi; dx++) {
@@ -207,12 +208,12 @@ function brushOffsets(size) {
   return offsets;
 }
 
-function expandWithBrush(base, size) {
-  const s = Number(size) | 0;
-  if (s <= 1 || base.length === 0) return base;
+function expandWithBrush(base: readonly PointTuple[], size: number): PointTuple[] {
+  const s = size | 0;
+  if (s <= 1 || base.length === 0) return [...base];
   const offsets = brushOffsets(s);
-  const seen = new Set();
-  const out = [];
+  const seen = new Set<string>();
+  const out: PointTuple[] = [];
   for (const [x, y] of base) {
     for (const [dx, dy] of offsets) {
       const px = x + BigInt(dx);
@@ -227,60 +228,57 @@ function expandWithBrush(base, size) {
   return out;
 }
 
-export function rasterizeShape(tool, x0, y0, x1, y1, size = 1) {
-  const bx0 = BigInt(x0);
-  const by0 = BigInt(y0);
-  const bx1 = BigInt(x1);
-  const by1 = BigInt(y1);
-  const spanX = bx0 < bx1 ? bx1 - bx0 : bx0 - bx1;
-  const spanY = by0 < by1 ? by1 - by0 : by0 - by1;
+export function rasterizeShape(
+  tool: ToolId | number,
+  x0: bigint,
+  y0: bigint,
+  x1: bigint,
+  y1: bigint,
+  size = 1
+): PointTuple[] {
+  const spanX = x0 < x1 ? x1 - x0 : x0 - x1;
+  const spanY = y0 < y1 ? y1 - y0 : y0 - y1;
   if (spanX > BigInt(MAX_VIEWPORT_W) || spanY > BigInt(MAX_VIEWPORT_H)) {
     throw new Error('shape exceeds maximum viewport bounds');
   }
 
   switch (tool) {
     case TOOL.LINE:
-      return expandWithBrush(rasterizeLine(bx0, by0, bx1, by1), size);
+      return expandWithBrush(rasterizeLine(x0, y0, x1, y1), size);
     case TOOL.RECT:
-      return expandWithBrush(rasterizeRect(bx0, by0, bx1, by1, false), size);
+      return expandWithBrush(rasterizeRect(x0, y0, x1, y1, false), size);
     case TOOL.RECT_FILLED:
-      return rasterizeRect(bx0, by0, bx1, by1, true);
+      return rasterizeRect(x0, y0, x1, y1, true);
     case TOOL.CIRCLE:
-      return expandWithBrush(rasterizeEllipse(bx0, by0, bx1, by1, false), size);
+      return expandWithBrush(rasterizeEllipse(x0, y0, x1, y1, false), size);
     case TOOL.CIRCLE_FILLED:
-      return rasterizeEllipse(bx0, by0, bx1, by1, true);
+      return rasterizeEllipse(x0, y0, x1, y1, true);
     default:
       throw new Error(`unknown shape tool: ${tool}`);
   }
 }
 
-export function brushDisk(cx, cy, size) {
-  const bx = BigInt(cx);
-  const by = BigInt(cy);
-  const offsets = brushOffsets(size);
-  return offsets.map(([dx, dy]) => [bx + BigInt(dx), by + BigInt(dy)]);
+export function brushDisk(cx: bigint, cy: bigint, size: number): PointTuple[] {
+  return brushOffsets(size).map(([dx, dy]) => [cx + BigInt(dx), cy + BigInt(dy)]);
 }
 
-export function rasterizeStroke(points, size = 1) {
-  if (!Array.isArray(points) || points.length === 0 || points.length > MAX_STROKE_POINTS) {
+export function rasterizeStroke(points: readonly PointTuple[], size = 1): PointTuple[] {
+  if (points.length === 0 || points.length > MAX_STROKE_POINTS) {
     throw new Error('invalid stroke points');
   }
-  const pts = points.map(([x, y]) => {
-    const bx = BigInt(x);
-    const by = BigInt(y);
-    if (bx < MIN_WORLD || bx > MAX_WORLD || by < MIN_WORLD || by > MAX_WORLD) {
+  for (const [x, y] of points) {
+    if (x < MIN_WORLD || x > MAX_WORLD || y < MIN_WORLD || y > MAX_WORLD) {
       throw new Error('coordinates outside world bounds');
     }
-    return [bx, by];
-  });
-  if (pts.length === 1) {
-    return expandWithBrush(pts, size);
   }
-  const center = [];
-  const seen = new Set();
-  for (let i = 0; i < pts.length - 1; i++) {
-    const [x0, y0] = pts[i];
-    const [x1, y1] = pts[i + 1];
+  if (points.length === 1) {
+    return expandWithBrush(points, size);
+  }
+  const center: PointTuple[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < points.length - 1; i++) {
+    const [x0, y0] = points[i];
+    const [x1, y1] = points[i + 1];
     const spanX = x1 >= x0 ? x1 - x0 : x0 - x1;
     const spanY = y1 >= y0 ? y1 - y0 : y0 - y1;
     if (spanX > BigInt(MAX_VIEWPORT_W) || spanY > BigInt(MAX_VIEWPORT_H)) {
@@ -296,27 +294,27 @@ export function rasterizeStroke(points, size = 1) {
   return expandWithBrush(center, size);
 }
 
-export function constrainLine45(x0, y0, x1, y1) {
-  const dx = Number(BigInt(x1) - BigInt(x0));
-  const dy = Number(BigInt(y1) - BigInt(y0));
+export function constrainLine45(x0: bigint, y0: bigint, x1: bigint, y1: bigint): PointTuple {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
   const ax = Math.abs(dx);
   const ay = Math.abs(dy);
-  if (ax === 0 && ay === 0) return [BigInt(x1), BigInt(y1)];
-  if (ax > ay * 2) return [BigInt(x1), BigInt(y0)];
-  if (ay > ax * 2) return [BigInt(x0), BigInt(y1)];
+  if (ax === 0 && ay === 0) return [x1, y1];
+  if (ax > ay * 2) return [x1, y0];
+  if (ay > ax * 2) return [x0, y1];
   const len = Math.max(ax, ay);
   return [
-    BigInt(x0) + BigInt(dx < 0 ? -len : len),
-    BigInt(y0) + BigInt(dy < 0 ? -len : len),
+    x0 + BigInt(dx < 0 ? -len : len),
+    y0 + BigInt(dy < 0 ? -len : len),
   ];
 }
 
-export function constrainSquare(x0, y0, x1, y1) {
-  const dx = Number(BigInt(x1) - BigInt(x0));
-  const dy = Number(BigInt(y1) - BigInt(y0));
+export function constrainSquare(x0: bigint, y0: bigint, x1: bigint, y1: bigint): PointTuple {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
   const len = Math.min(Math.max(Math.abs(dx), Math.abs(dy)), MAX_VIEWPORT_H);
   return [
-    BigInt(x0) + BigInt(dx < 0 ? -len : len),
-    BigInt(y0) + BigInt(dy < 0 ? -len : len),
+    x0 + BigInt(dx < 0 ? -len : len),
+    y0 + BigInt(dy < 0 ? -len : len),
   ];
 }

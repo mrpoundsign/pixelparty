@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/protocol"
 	"github.com/mrpoundsign/pixelparty/internal/raster"
 	"github.com/mrpoundsign/pixelparty/internal/store"
@@ -295,4 +296,44 @@ func TestRegionalChat3x3Boundary(t *testing.T) {
 		t.Fatalf("unexpected c1 chat msg: %+v err=%v", d1, err)
 	}
 	assertNoOp(t, cFar, protocol.OpChatMsg, 150*time.Millisecond)
+}
+
+func TestPresenceGlobalAndBookmarkChat(t *testing.T) {
+	_, _, srv := setupHubServer(t)
+
+	_, wx, wy, _ := coord.HashBookmark("welcome")
+	_, mx, my, _ := coord.HashBookmark("mrpoundsign")
+
+	cW1 := dialTestClient(t, srv, "w1")
+	sendFrame(t, cW1, protocol.EncodeViewport(protocol.ViewportMsg{CamX: wx - 50, CamY: wy - 37, ViewW: 100, ViewH: 75}))
+	waitForOp(t, cW1, protocol.OpChatHistory, 2*time.Second)
+
+	cW2 := dialTestClient(t, srv, "w2")
+	sendFrame(t, cW2, protocol.EncodeViewport(protocol.ViewportMsg{CamX: wx - 50, CamY: wy - 37, ViewW: 100, ViewH: 75}))
+	waitForOp(t, cW2, protocol.OpChatHistory, 2*time.Second)
+
+	cM := dialTestClient(t, srv, "m1")
+	sendFrame(t, cM, protocol.EncodeViewport(protocol.ViewportMsg{CamX: mx - 50, CamY: my - 37, ViewW: 100, ViewH: 75}))
+	waitForOp(t, cM, protocol.OpChatHistory, 2*time.Second)
+
+	// Distant client cW1 must receive updated TotalOnline=3 while NearbyCount stays 2.
+	for {
+		p := waitForOp(t, cW1, protocol.OpPresence, 2*time.Second)
+		pm, err := protocol.DecodePresence(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pm.TotalOnline == 3 && pm.NearbyCount == 2 {
+			break
+		}
+	}
+
+	// Both clients on #welcome share chat; #mrpoundsign is isolated.
+	chatW, _ := protocol.EncodeChatSend("on welcome")
+	sendFrame(t, cW1, chatW)
+	wGot, err := protocol.DecodeChatMsg(waitForOp(t, cW2, protocol.OpChatMsg, 2*time.Second))
+	if err != nil || wGot.Message != "on welcome" {
+		t.Fatalf("expected cW2 to receive #welcome chat, got (%+v, %v)", wGot, err)
+	}
+	assertNoOp(t, cM, protocol.OpChatMsg, 150*time.Millisecond)
 }

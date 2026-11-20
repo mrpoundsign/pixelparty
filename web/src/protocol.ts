@@ -19,19 +19,101 @@ export const OP = Object.freeze({
   STROKE_BROADCAST: 0x8a,
   CHUNK_SPARSE: 0x8b,
   ERROR: 0x8f,
-});
+} as const);
+
+export interface PixelDelta {
+  dx: number;
+  dy: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface StrokeDelta {
+  dx: number;
+  dy: number;
+}
+
+export interface SparsePixel {
+  lx: number;
+  ly: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface ChatEntry {
+  id: bigint;
+  createdAt: number;
+  x: bigint;
+  y: bigint;
+  username: string;
+  message: string;
+}
+
+export type ServerMessage =
+  | {
+      op: typeof OP.WELCOME;
+      clientId: number;
+      maxViewW: number;
+      maxViewH: number;
+      chunkSize: number;
+      regionSize: number;
+      username: string;
+    }
+  | { op: typeof OP.CHUNK_PNG; cx: bigint; cy: bigint; version: bigint; png: Uint8Array }
+  | { op: typeof OP.CHUNK_SPARSE; cx: bigint; cy: bigint; version: bigint; pixels: SparsePixel[] }
+  | { op: typeof OP.PIXEL_BATCH_BROADCAST; baseX: bigint; baseY: bigint; pixels: PixelDelta[] }
+  | {
+      op: typeof OP.SHAPE_BROADCAST;
+      tool: number;
+      x0: bigint;
+      y0: bigint;
+      x1: bigint;
+      y1: bigint;
+      r: number;
+      g: number;
+      b: number;
+      size: number;
+    }
+  | {
+      op: typeof OP.STROKE_BROADCAST;
+      size: number;
+      r: number;
+      g: number;
+      b: number;
+      baseX: bigint;
+      baseY: bigint;
+      points: StrokeDelta[];
+    }
+  | { op: typeof OP.CHAT_MSG; entry: ChatEntry }
+  | { op: typeof OP.CHAT_HISTORY; rx: bigint; ry: bigint; entries: ChatEntry[] }
+  | { op: typeof OP.PRESENCE; nearbyCount: number; totalOnline: number }
+  | {
+      op: typeof OP.CURSOR_BROADCAST;
+      clientId: number;
+      x: bigint;
+      y: bigint;
+      r: number;
+      g: number;
+      b: number;
+      username: string;
+    }
+  | { op: typeof OP.CURSOR_LEAVE; clientId: number }
+  | { op: typeof OP.ERROR; message: string }
+  | { op: 0; rawOp: number };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function readU16String(view, bytes, offset) {
+function readU16String(view: DataView, bytes: Uint8Array, offset: number): [string, number] {
   const len = view.getUint16(offset, false);
   const start = offset + 2;
   const end = start + len;
   return [decoder.decode(bytes.subarray(start, end)), end];
 }
 
-export function encodeHello(username) {
+export function encodeHello(username: string): ArrayBuffer {
   const nameBytes = encoder.encode(username);
   const buf = new ArrayBuffer(3 + nameBytes.length);
   const view = new DataView(buf);
@@ -42,23 +124,23 @@ export function encodeHello(username) {
   return buf;
 }
 
-export function encodeViewport(camX, camY, viewW, viewH) {
+export function encodeViewport(camX: bigint, camY: bigint, viewW: number, viewH: number): ArrayBuffer {
   const buf = new ArrayBuffer(21);
   const view = new DataView(buf);
   view.setUint8(0, OP.VIEWPORT);
-  view.setBigInt64(1, BigInt(camX), false);
-  view.setBigInt64(9, BigInt(camY), false);
+  view.setBigInt64(1, camX, false);
+  view.setBigInt64(9, camY, false);
   view.setUint16(17, viewW, false);
   view.setUint16(19, viewH, false);
   return buf;
 }
 
-export function encodePixelBatch(baseX, baseY, pixels) {
+export function encodePixelBatch(baseX: bigint, baseY: bigint, pixels: readonly PixelDelta[]): ArrayBuffer {
   const buf = new ArrayBuffer(19 + pixels.length * 7);
   const view = new DataView(buf);
   view.setUint8(0, OP.PIXEL_BATCH);
-  view.setBigInt64(1, BigInt(baseX), false);
-  view.setBigInt64(9, BigInt(baseY), false);
+  view.setBigInt64(1, baseX, false);
+  view.setBigInt64(9, baseY, false);
   view.setUint16(17, pixels.length, false);
   let off = 19;
   for (const p of pixels) {
@@ -72,17 +154,25 @@ export function encodePixelBatch(baseX, baseY, pixels) {
   return buf;
 }
 
-export function encodeShape(tool, x0, y0, x1, y1, r, g, b, size = 1) {
-  const bx0 = BigInt(x0);
-  const by0 = BigInt(y0);
-  const dx = Number(BigInt(x1) - bx0);
-  const dy = Number(BigInt(y1) - by0);
+export function encodeShape(
+  tool: number,
+  x0: bigint,
+  y0: bigint,
+  x1: bigint,
+  y1: bigint,
+  r: number,
+  g: number,
+  b: number,
+  size = 1
+): ArrayBuffer {
+  const dx = Number(x1 - x0);
+  const dy = Number(y1 - y0);
   const buf = new ArrayBuffer(26);
   const view = new DataView(buf);
   view.setUint8(0, OP.SHAPE);
   view.setUint8(1, tool);
-  view.setBigInt64(2, bx0, false);
-  view.setBigInt64(10, by0, false);
+  view.setBigInt64(2, x0, false);
+  view.setBigInt64(10, y0, false);
   view.setInt16(18, dx, false);
   view.setInt16(20, dy, false);
   view.setUint8(22, r);
@@ -92,9 +182,15 @@ export function encodeShape(tool, x0, y0, x1, y1, r, g, b, size = 1) {
   return buf;
 }
 
-export function encodeStroke(size, r, g, b, baseX, baseY, points) {
-  const bx = BigInt(baseX);
-  const by = BigInt(baseY);
+export function encodeStroke(
+  size: number,
+  r: number,
+  g: number,
+  b: number,
+  baseX: bigint,
+  baseY: bigint,
+  points: readonly StrokeDelta[]
+): ArrayBuffer {
   const buf = new ArrayBuffer(23 + points.length * 4);
   const view = new DataView(buf);
   view.setUint8(0, OP.STROKE);
@@ -102,8 +198,8 @@ export function encodeStroke(size, r, g, b, baseX, baseY, points) {
   view.setUint8(2, r);
   view.setUint8(3, g);
   view.setUint8(4, b);
-  view.setBigInt64(5, bx, false);
-  view.setBigInt64(13, by, false);
+  view.setBigInt64(5, baseX, false);
+  view.setBigInt64(13, baseY, false);
   view.setUint16(21, points.length, false);
   let off = 23;
   for (const pt of points) {
@@ -114,7 +210,7 @@ export function encodeStroke(size, r, g, b, baseX, baseY, points) {
   return buf;
 }
 
-export function encodeChatSend(msg) {
+export function encodeChatSend(msg: string): ArrayBuffer {
   const msgBytes = encoder.encode(msg);
   const buf = new ArrayBuffer(3 + msgBytes.length);
   const view = new DataView(buf);
@@ -125,7 +221,7 @@ export function encodeChatSend(msg) {
   return buf;
 }
 
-export function encodeCursor(dx, dy, r, g, b) {
+export function encodeCursor(dx: number, dy: number, r: number, g: number, b: number): ArrayBuffer {
   const buf = new ArrayBuffer(8);
   const view = new DataView(buf);
   view.setUint8(0, OP.CURSOR);
@@ -137,18 +233,18 @@ export function encodeCursor(dx, dy, r, g, b) {
   return buf;
 }
 
-function decodeChatEntry(view, bytes, offset) {
+function decodeChatEntry(view: DataView, bytes: Uint8Array, offset: number): [ChatEntry, number] {
   const id = view.getBigInt64(offset, false);
   const createdAt = view.getBigInt64(offset + 8, false);
   const x = view.getBigInt64(offset + 16, false);
   const y = view.getBigInt64(offset + 24, false);
   let [username, off] = readU16String(view, bytes, offset + 32);
-  let message;
+  let message: string;
   [message, off] = readU16String(view, bytes, off);
   return [{ id, createdAt: Number(createdAt), x, y, username, message }, off];
 }
 
-export function decodeMessage(buffer) {
+export function decodeMessage(buffer: ArrayBuffer): ServerMessage {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 1) throw new Error('empty binary frame');
   const view = new DataView(buffer);
@@ -175,7 +271,7 @@ export function decodeMessage(buffer) {
       const baseX = view.getBigInt64(1, false);
       const baseY = view.getBigInt64(9, false);
       const count = view.getUint16(17, false);
-      const pixels = new Array(count);
+      const pixels: PixelDelta[] = new Array(count);
       let off = 19;
       for (let i = 0; i < count; i++) {
         pixels[i] = {
@@ -215,7 +311,7 @@ export function decodeMessage(buffer) {
       const baseX = view.getBigInt64(5, false);
       const baseY = view.getBigInt64(13, false);
       const count = view.getUint16(21, false);
-      const points = new Array(count);
+      const points: StrokeDelta[] = new Array(count);
       let off = 23;
       for (let i = 0; i < count; i++) {
         points[i] = {
@@ -231,7 +327,7 @@ export function decodeMessage(buffer) {
       const cy = view.getBigInt64(9, false);
       const version = view.getBigUint64(17, false);
       const count = view.getUint16(25, false);
-      const pixels = new Array(count);
+      const pixels: SparsePixel[] = new Array(count);
       let off = 27;
       for (let i = 0; i < count; i++) {
         pixels[i] = {
@@ -253,7 +349,7 @@ export function decodeMessage(buffer) {
       const rx = view.getBigInt64(1, false);
       const ry = view.getBigInt64(9, false);
       const count = view.getUint16(17, false);
-      const entries = new Array(count);
+      const entries: ChatEntry[] = new Array(count);
       let off = 19;
       for (let i = 0; i < count; i++) {
         [entries[i], off] = decodeChatEntry(view, bytes, off);
@@ -285,6 +381,6 @@ export function decodeMessage(buffer) {
       return { op, message };
     }
     default:
-      return { op };
+      return { op: 0, rawOp: op };
   }
 }

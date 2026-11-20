@@ -1,6 +1,6 @@
 # PixelParty
 
-A real-time, massive **signed 64-bit** (`int64` × `int64`) shared pixel canvas built in **Go** with an embedded **SQLite** backend and zero-dependency vanilla ES modules.
+A real-time, massive **signed 64-bit** (`int64` × `int64`) shared pixel canvas built in **Go** with an embedded **SQLite** backend and a strict **TypeScript** frontend bundled via `esbuild`.
 
 ## Features
 
@@ -15,7 +15,7 @@ A real-time, massive **signed 64-bit** (`int64` × `int64`) shared pixel canvas 
 
 ## Wire Protocol (Why Custom Binary over Msgpack)
 
-Instead of Msgpack, CBOR, or JSON, PixelParty uses a tiny Big-Endian binary framing protocol over WebSockets (`internal/protocol` ↔ `web/static/protocol.js`):
+Instead of Msgpack, CBOR, or JSON, PixelParty uses a tiny Big-Endian binary framing protocol over WebSockets (`internal/protocol` ↔ `web/src/protocol.ts`):
 
 - **Native 64-bit `int64` / `BigInt`**: `DataView.getBigInt64` / `setBigInt64` reads and writes exact 64-bit coordinates natively in the browser with zero third-party serialization libraries.
 - **Compact Polyline Strokes (`OpStroke` / `0x07`)**: Freehand brush strokes send only pointer polyline vertices (`4 bytes/vertex` relative to a 64-bit anchor + brush size + RGB), rasterized deterministically on server and peers (`OpPixelBatch` remains supported for arbitrary multi-color batches).
@@ -32,15 +32,25 @@ Instead of Msgpack, CBOR, or JSON, PixelParty uses a tiny Big-Endian binary fram
 ## Quick Start
 
 ```powershell
-# Run tests and vet
+# Install TypeScript / esbuild dev dependencies (once)
+npm install
+
+# Run TS tests, Go vet, and Go unit/integration tests
 .\build.ps1 test
 
-# Build binary into build/bin/pixelparty.exe
+# Bundle web/src/*.ts -> web/static/app.js and build binary into build/bin/pixelparty.exe
 .\build.ps1 build
 
 # Start server (default http://localhost:8080)
 .\build.ps1 run
 ```
+
+Frontend npm scripts:
+
+- `npm run typecheck` — run `tsc --noEmit` across `web/src/**/*.ts`
+- `npm run build` — typecheck and bundle `web/src/app.ts` into `web/static/app.js`
+- `npm run watch` — watch and rebundle TypeScript changes during development
+- `npm test` — run `node --test web/src/*.test.ts`
 
 Flags:
 

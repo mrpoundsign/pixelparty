@@ -1,0 +1,16 @@
+{
+  "name": "pixelparty-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && esbuild web/src/app.ts --bundle --format=esm --outfile=web/static/app.js --sourcemap",
+    "watch": "esbuild web/src/app.ts --bundle --format=esm --outfile=web/static/app.js --sourcemap --watch",
+    "test": "node --test web/src/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  }
+}
