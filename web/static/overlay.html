@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PixelParty Live Overlay</title>
+  <link rel="stylesheet" href="/overlay.css">
+</head>
+<body>
+  <main id="overlay-stage" class="overlay-stage">
+    <canvas id="overlay-canvas" aria-label="PixelParty live canvas overlay"></canvas>
+    <canvas id="cursor-canvas" class="cursor-canvas" aria-hidden="true" hidden></canvas>
+    <div id="overlay-hud" class="overlay-hud" hidden>
+      <span id="hud-dot" class="hud-dot"></span>
+      <span id="hud-label">Connecting...</span>
+    </div>
+  </main>
+  <script type="module" src="/overlay.js"></script>
+</body>
+</html>

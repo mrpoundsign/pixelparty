@@ -4,8 +4,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && esbuild web/src/app.ts --bundle --format=esm --outfile=web/static/app.js --sourcemap",
-    "watch": "esbuild web/src/app.ts --bundle --format=esm --outfile=web/static/app.js --sourcemap --watch",
+    "build": "tsc --noEmit && esbuild web/src/app.ts web/src/overlay.ts --bundle --format=esm --outdir=web/static --sourcemap",
+    "watch": "esbuild web/src/app.ts web/src/overlay.ts --bundle --format=esm --outdir=web/static --sourcemap --watch",
     "test": "node --test web/src/*.test.ts"
   },
   "devDependencies": {

@@ -28,7 +28,8 @@ func setupTestServer(t *testing.T) (http.Handler, *world.World) {
 	w := world.New(st, 64, time.Hour)
 	h := hub.New(w, st)
 	staticFS := fstest.MapFS{
-		"index.html": {Data: []byte("<!doctype html><html><body>ok</body></html>")},
+		"index.html":   {Data: []byte("<!doctype html><html><body>ok</body></html>")},
+		"overlay.html": {Data: []byte("<!doctype html><html><body>overlay-ok</body></html>")},
 	}
 	t.Cleanup(func() {
 		h.Shutdown()
@@ -116,5 +117,18 @@ func TestHTTPEndpoints(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("ok")) {
 		t.Fatalf("static root got %d", rec.Code)
+	}
+
+	// /overlay and subpaths
+	for _, p := range []string{"/overlay", "/overlay/welcome/400.300", "/overlay/@0,0/1920x1080"} {
+		req = httptest.NewRequest(http.MethodGet, p, nil)
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("overlay-ok")) {
+			t.Fatalf("%s got status=%d body=%q", p, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+			t.Fatalf("%s Content-Type = %q", p, ct)
+		}
 	}
 }

@@ -74,6 +74,7 @@ type Client struct {
 	resyncChunks map[coord.ChunkKey]struct{}
 
 	// Protected by hub.mu
+	readOnly    bool
 	username    string
 	hasViewport bool
 	camX        int64
@@ -147,7 +148,13 @@ func New(w *world.World, st *store.Store) *Hub {
 func (h *Hub) OnlineCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return len(h.clients)
+	count := 0
+	for cl := range h.clients {
+		if !cl.readOnly {
+			count++
+		}
+	}
+	return count
 }
 
 func (h *Hub) Shutdown() {
@@ -171,11 +178,13 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(maxReadBytes)
 
+	readOnly := r.URL.Query().Get("mode") == "overlay"
 	id := h.nextID.Add(1)
 	client := &Client{
 		hub:          h,
 		conn:         conn,
 		id:           id,
+		readOnly:     readOnly,
 		username:     defaultUsername(id),
 		send:         make(chan []byte, sendQueueSize),
 		resyncNotify: make(chan struct{}, 1),
@@ -189,10 +198,16 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	h.register(client)
 	defer h.unregister(client)
 
+	maxViewW := uint16(coord.MaxViewportW)
+	maxViewH := uint16(coord.MaxViewportH)
+	if readOnly {
+		maxViewW = coord.MaxExportW
+		maxViewH = coord.MaxExportH
+	}
 	if frame, err := protocol.EncodeWelcome(protocol.WelcomeMsg{
 		ClientID:   client.id,
-		MaxViewW:   coord.MaxViewportW,
-		MaxViewH:   coord.MaxViewportH,
+		MaxViewW:   maxViewW,
+		MaxViewH:   maxViewH,
 		ChunkSize:  coord.ChunkSize,
 		RegionSize: coord.RegionSize,
 		Username:   client.username,
@@ -265,13 +280,15 @@ func (h *Hub) unregister(c *Client) {
 	}
 	h.mu.Unlock()
 
-	if hadViewport {
+	if hadViewport && !c.readOnly {
 		leaveFrame = protocol.EncodeCursorLeave(c.id)
 		for _, peer := range affected {
 			peer.enqueue(leaveFrame, nil)
 		}
 	}
-	h.broadcastPresence()
+	if !c.readOnly {
+		h.broadcastPresence()
+	}
 	_ = c.conn.CloseNow()
 }
 
@@ -376,6 +393,20 @@ func (c *Client) readLoop(ctx context.Context) {
 			continue
 		}
 
+		if c.readOnly {
+			switch data[0] {
+			case protocol.OpViewport:
+				c.handleViewport(ctx, data)
+			case protocol.OpHello:
+				// Ignored on read-only overlay connections.
+			case protocol.OpPixelBatch, protocol.OpShape, protocol.OpStroke, protocol.OpChatSend, protocol.OpCursor:
+				c.sendError("overlay connection is read-only")
+			default:
+				c.sendError("unknown opcode")
+			}
+			continue
+		}
+
 		switch data[0] {
 		case protocol.OpHello:
 			c.handleHello(data)
@@ -474,17 +505,24 @@ func (c *Client) handleViewport(ctx context.Context, data []byte) {
 		return
 	}
 
+	maxW := uint16(coord.MaxViewportW)
+	maxH := uint16(coord.MaxViewportH)
+	if c.readOnly {
+		maxW = coord.MaxExportW
+		maxH = coord.MaxExportH
+	}
+
 	vw := msg.ViewW
 	if vw < 1 {
 		vw = 1
-	} else if vw > coord.MaxViewportW {
-		vw = coord.MaxViewportW
+	} else if vw > maxW {
+		vw = maxW
 	}
 	vh := msg.ViewH
 	if vh < 1 {
 		vh = 1
-	} else if vh > coord.MaxViewportH {
-		vh = coord.MaxViewportH
+	} else if vh > maxH {
+		vh = maxH
 	}
 
 	camX := coord.ClampWorld(msg.CamX)
@@ -579,7 +617,7 @@ func (c *Client) handleViewport(ctx context.Context, data []byte) {
 	c.region = newRegion
 	c.hub.mu.Unlock()
 
-	if regionChanged && hadViewport {
+	if regionChanged && hadViewport && !c.readOnly {
 		leaveFrame := protocol.EncodeCursorLeave(c.id)
 		for _, peer := range oldNeighbors {
 			// Only notify peers that are no longer within the 3x3 neighborhood of newRegion.
@@ -611,7 +649,7 @@ func (c *Client) handleViewport(ctx context.Context, data []byte) {
 		}
 	}
 
-	if regionChanged {
+	if regionChanged && !c.readOnly {
 		if c.hub.store != nil {
 			hist, err := c.hub.store.GetRegionalChatHistory(ctx, newRegion.RX, newRegion.RY, chatHistoryLimit)
 			if err == nil {
@@ -883,6 +921,9 @@ func (c *Client) handleChatSend(ctx context.Context, data []byte) {
 	c.hub.mu.RUnlock()
 
 	for _, t := range targets {
+		if t.readOnly {
+			continue
+		}
 		t.enqueue(frame, nil)
 	}
 }
@@ -986,19 +1027,38 @@ func (h *Hub) collectNeighborhoodLocked(center coord.RegionKey, exclude *Client)
 	return out
 }
 
+func (h *Hub) countNearbyArtistsLocked(center coord.RegionKey) uint32 {
+	var count uint32
+	for _, rx := range neighborOffsets(center.RX) {
+		for _, ry := range neighborOffsets(center.RY) {
+			rk := coord.RegionKey{RX: rx, RY: ry}
+			for cl := range h.regionSubs[rk] {
+				if !cl.readOnly {
+					count++
+				}
+			}
+		}
+	}
+	return count
+}
+
 func (h *Hub) broadcastPresence() {
 	h.mu.RLock()
-	total := uint32(len(h.clients))
+	var total uint32
 	targets := make(map[*Client]coord.RegionKey, len(h.clients))
 	counts := make(map[coord.RegionKey]uint32)
 	for cl := range h.clients {
+		if cl.readOnly {
+			continue
+		}
+		total++
 		if !cl.hasViewport {
 			continue
 		}
 		rk := cl.region
 		targets[cl] = rk
 		if _, ok := counts[rk]; !ok {
-			counts[rk] = uint32(len(h.collectNeighborhoodLocked(rk, nil)))
+			counts[rk] = h.countNearbyArtistsLocked(rk)
 		}
 	}
 	h.mu.RUnlock()

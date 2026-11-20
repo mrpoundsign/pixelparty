@@ -32,6 +32,9 @@
       <button type="button" id="btn-username" class="ghost-btn" command="show-modal" commandfor="user-dialog">
         <span id="username-label">Artist</span>
       </button>
+      <button type="button" id="btn-overlay-open" class="ghost-btn" command="show-modal" commandfor="overlay-dialog" title="Build live OBS or screen overlay URL">
+        Overlay
+      </button>
       <button type="button" id="btn-export-open" class="primary-btn" command="show-modal" commandfor="export-dialog">
         Export PNG
       </button>
@@ -101,6 +104,7 @@
           <button type="button" id="btn-sel-copy" class="tb-btn" aria-disabled="true" title="Copy selection (Ctrl+C)">Copy</button>
           <button type="button" id="btn-sel-cut" class="tb-btn" aria-disabled="true" title="Cut selection (Ctrl+X)">Cut</button>
           <button type="button" id="btn-sel-export" class="tb-btn" aria-disabled="true" title="Export active selection as PNG">Export</button>
+          <button type="button" id="btn-sel-overlay" class="tb-btn" aria-disabled="true" title="Create live OBS / screen overlay URL from selection">Overlay</button>
           <button type="button" id="btn-sel-clear" class="tb-btn" aria-disabled="true" title="Clear selection or exit paste (Esc)">Clear</button>
         </div>
         <span class="toolbar-sep" role="separator" aria-orientation="vertical"></span>
@@ -276,6 +280,94 @@
     </form>
   </dialog>
 
+  <!-- Live Overlay URL Modal -->
+  <dialog id="overlay-dialog" closedby="any" aria-labelledby="overlay-dialog-title">
+    <div class="dialog-header">
+      <h2 id="overlay-dialog-title">Live OBS / Screen Overlay URL</h2>
+      <button type="button" class="icon-btn" commandfor="overlay-dialog" command="close" aria-label="Close">×</button>
+    </div>
+    <form id="overlay-form" class="dialog-form" novalidate>
+      <div class="preset-row">
+        <button type="button" class="ghost-btn" id="btn-ov-viewport">Current Viewport</button>
+        <button type="button" class="ghost-btn" id="btn-ov-selection">Active Selection</button>
+        <button type="button" class="ghost-btn" id="btn-ov-select">Select on Canvas</button>
+        <button type="button" class="ghost-btn" id="btn-ov-800">800×600</button>
+        <button type="button" class="ghost-btn" id="btn-ov-720">1280×720</button>
+        <button type="button" class="ghost-btn" id="btn-ov-1080">1920×1080</button>
+      </div>
+
+      <div class="field">
+        <label for="input-ov-target">Hashtag or 64-bit X,Y</label>
+        <input type="text" id="input-ov-target" name="target" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="#welcome or 0,0" required autofocus>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="input-ov-w">Viewport Width (1–1920)</label>
+          <input type="text" id="input-ov-w" name="w" inputmode="numeric" pattern="^\d{1,4}$" required>
+        </div>
+        <div class="field">
+          <label for="input-ov-h">Viewport Height (1–1080)</label>
+          <input type="text" id="input-ov-h" name="h" inputmode="numeric" pattern="^\d{1,4}$" required>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="input-ov-fit">Scaling Mode</label>
+          <select id="input-ov-fit" class="dialog-select" name="fit">
+            <option value="contain">Contain (fit inside screen)</option>
+            <option value="pixel">Integer Pixel (crisp multiple)</option>
+            <option value="cover">Cover (fill, crop edges)</option>
+            <option value="fill">Stretch (fill exact frame)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="input-ov-anchor">Coordinate Anchor</label>
+          <select id="input-ov-anchor" class="dialog-select" name="anchor">
+            <option value="center">Center on target</option>
+            <option value="tl">Top-left corner (exact rect)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="dialog-check-group">
+        <div class="checkbox-row">
+          <input type="checkbox" id="opt-ov-trans" checked>
+          <label for="opt-ov-trans">Transparent white background (OBS)</label>
+        </div>
+        <div class="checkbox-row">
+          <input type="checkbox" id="opt-ov-cursors">
+          <label for="opt-ov-cursors">Show live artist cursors</label>
+        </div>
+        <div class="checkbox-row">
+          <input type="checkbox" id="opt-ov-hud">
+          <label for="opt-ov-hud">Show status HUD badge</label>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="input-ov-url">Live Browser Source URL</label>
+        <div class="copy-row">
+          <input type="text" id="input-ov-url" readonly aria-label="Live overlay URL" spellcheck="false">
+          <span class="copy-wrap">
+            <button type="button" id="btn-ov-copy" class="primary-btn copy-button" command="--copy" commandfor="input-ov-url">Copy URL</button>
+            <span id="ov-copy-tip" class="copy-tip" role="status"></span>
+          </span>
+        </div>
+        <span id="overlay-dims-hint" class="hint mono-readout"></span>
+        <span class="hint">Supports hashtag/size (<code>/overlay/welcome/400.300</code>) or exact rectangle (<code>/overlay/10,20..150,90</code>).</span>
+      </div>
+
+      <p id="overlay-error" class="form-error" aria-live="polite" hidden></p>
+
+      <div class="dialog-actions">
+        <a id="btn-ov-open" class="ghost-btn dialog-link-btn" href="/overlay/0,0/800x600" target="_blank" rel="noopener">Open Overlay</a>
+        <button type="button" class="ghost-btn" commandfor="overlay-dialog" command="close">Close</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Help Modal -->
   <dialog id="help-dialog" closedby="any" aria-labelledby="help-dialog-title">
     <div class="dialog-header">
@@ -289,9 +381,10 @@
         <li><strong>Pan:</strong> Hold <kbd>Space</kbd> + drag, Middle-click drag, Right-click drag, Pan tool (<kbd>H</kbd>), or Arrow keys.</li>
         <li><strong>Zoom:</strong> Mouse wheel or <kbd>+</kbd> / <kbd>-</kbd> (viewport capped at 800×600 pixels).</li>
         <li><strong>Eyedropper:</strong> Press <kbd>I</kbd> or hold <kbd>Alt</kbd> + click any pixel.</li>
-        <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (or <kbd>X</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em>.</li>
+        <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (or <kbd>X</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em> / <em>Overlay</em>.</li>
         <li><strong>Paste Ghost Stamp:</strong> Press <kbd>Ctrl+V</kbd> (or click <em>Paste</em>) to float a ghost preview under your cursor; click (or touch-drag and release) to stamp repeatedly. Flip/Rotate or toggle <em>Skip White</em> in the bar; press <kbd>Esc</kbd> to exit.</li>
         <li><strong>Hashtag Bookmarks:</strong> Visit <code>/#anyword</code> in the URL bar to hash deterministically into 64-bit world space.</li>
+        <li><strong>Live Overlay (OBS / Screens):</strong> Drag any selection and click <em>Overlay</em>, or visit <code>/overlay/&lt;tag&gt;/&lt;W&gt;x&lt;H&gt;</code> or <code>/overlay/&lt;x0&gt;,&lt;y0&gt;..&lt;x1&gt;,&lt;y1&gt;</code> for a live read-only view up to 1920×1080.</li>
         <li><strong>Regional Chat:</strong> Chat is scoped to your local 2048×2048 region (plus neighboring 3×3 cells). Click any message coordinate to jump there.</li>
       </ul>
       <div class="dialog-actions">

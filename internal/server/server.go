@@ -41,6 +41,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/bookmark", s.handleBookmark)
 	s.mux.HandleFunc("GET /api/bookmarks", s.handleBookmarks)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /overlay", s.handleOverlayPage)
+	s.mux.HandleFunc("GET /overlay/{rest...}", s.handleOverlayPage)
 	if s.static != nil {
 		fileSrv := http.FileServerFS(s.static)
 		s.mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -190,4 +192,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"online":       s.hub.OnlineCount(),
 		"cachedChunks": s.world.CachedChunkCount(),
 	})
+}
+
+func (s *Server) handleOverlayPage(w http.ResponseWriter, r *http.Request) {
+	if s.static == nil {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(s.static, "overlay.html")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }

@@ -52,6 +52,7 @@ import {
   type SelectionRect,
   type ClipboardBuffer,
 } from './clipboard.ts';
+import { buildOverlayURL, parseOverlayURL, type OverlayAnchor, type OverlayFit } from './overlay-url.ts';
 
 const PALETTE = [
   '#000000', '#1e293b', '#475569', '#94a3b8', '#cbd5e1', '#ffffff', '#ef4444', '#f97316',
@@ -65,6 +66,7 @@ const MAX_LOCAL_CHUNKS = 128;
 
 type ToolName = 'pencil' | 'eraser' | 'line' | 'rect' | 'circle' | 'eyedropper' | 'pan' | 'select' | 'paste';
 type DragMode = '' | 'draw' | 'shape' | 'pan' | 'select' | 'paste-position';
+type AfterSelectAction = '' | 'export' | 'overlay';
 
 interface RGB {
   r: number;
@@ -111,7 +113,7 @@ interface AppState {
   panOriginCamY: bigint;
   activePointerId: number | null;
   selection: SelectionRect | null;
-  exportAfterSelect: boolean;
+  afterSelectAction: AfterSelectAction;
   transparentWhite: boolean;
   hadSelectionBeforeDrag: boolean;
 }
@@ -176,6 +178,7 @@ const clipboardToolbar = byId<HTMLDivElement>('clipboard-toolbar');
 const btnSelCopy = byId<HTMLButtonElement>('btn-sel-copy');
 const btnSelCut = byId<HTMLButtonElement>('btn-sel-cut');
 const btnSelExport = byId<HTMLButtonElement>('btn-sel-export');
+const btnSelOverlay = byId<HTMLButtonElement>('btn-sel-overlay');
 const btnSelClear = byId<HTMLButtonElement>('btn-sel-clear');
 const btnSelPaste = byId<HTMLButtonElement>('btn-sel-paste');
 const btnStampFlipH = byId<HTMLButtonElement>('btn-stamp-fliph');
@@ -229,6 +232,21 @@ const exportError = byId<HTMLParagraphElement>('export-error');
 const exportPreviewImg = byId<HTMLImageElement>('export-preview-img');
 const exportPlaceholder = byId<HTMLSpanElement>('export-preview-placeholder');
 
+const overlayDialog = byId<HTMLDialogElement>('overlay-dialog');
+const inputOvTarget = byId<HTMLInputElement>('input-ov-target');
+const inputOvW = byId<HTMLInputElement>('input-ov-w');
+const inputOvH = byId<HTMLInputElement>('input-ov-h');
+const inputOvFit = byId<HTMLSelectElement>('input-ov-fit');
+const inputOvAnchor = byId<HTMLSelectElement>('input-ov-anchor');
+const optOvTrans = byId<HTMLInputElement>('opt-ov-trans');
+const optOvCursors = byId<HTMLInputElement>('opt-ov-cursors');
+const optOvHud = byId<HTMLInputElement>('opt-ov-hud');
+const inputOvUrl = byId<HTMLInputElement>('input-ov-url');
+const overlayDimsHint = byId<HTMLSpanElement>('overlay-dims-hint');
+const btnOvOpen = byId<HTMLAnchorElement>('btn-ov-open');
+const overlayError = byId<HTMLParagraphElement>('overlay-error');
+const overlayForm = byId<HTMLFormElement>('overlay-form');
+
 const state: AppState = {
   username: (localStorage.getItem('pixelparty_username') || '').trim() || 'Artist',
   clientId: 0,
@@ -268,7 +286,7 @@ const state: AppState = {
   panOriginCamY: 0n,
   activePointerId: null,
   selection: null,
-  exportAfterSelect: false,
+  afterSelectAction: '',
   transparentWhite: true,
   hadSelectionBeforeDrag: false,
 };
@@ -1438,11 +1456,20 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
     }
     const [ex, ey] = getConstrainedEnd();
     const sel = normalizeSelection(state.dragStartWX, state.dragStartWY, ex, ey);
-    if (state.exportAfterSelect) {
-      state.exportAfterSelect = false;
+    if (state.afterSelectAction === 'export') {
+      state.afterSelectAction = '';
       state.selection = sel;
       updateClipboardUI();
       openExportWithBounds(sel.x, sel.y, Math.min(MAX_EXPORT_W, sel.w), Math.min(MAX_EXPORT_H, sel.h));
+      selectTool('pencil');
+      scheduleRender();
+      return;
+    }
+    if (state.afterSelectAction === 'overlay') {
+      state.afterSelectAction = '';
+      state.selection = sel;
+      updateClipboardUI();
+      openOverlayFromSelection();
       selectTool('pencil');
       scheduleRender();
       return;
@@ -1454,7 +1481,7 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
     } else {
       state.selection = sel;
       updateClipboardUI();
-      showToast(`Selected ${sel.w}×${sel.h} — click Copy, Cut, or Export`);
+      showToast(`Selected ${sel.w}×${sel.h} — click Copy, Cut, Export, or Overlay`);
     }
     scheduleRender();
   }
@@ -1523,6 +1550,7 @@ function updateClipboardUI(): void {
   setToolbarDisabled(btnSelCopy, !hasSel);
   setToolbarDisabled(btnSelCut, !hasSel);
   setToolbarDisabled(btnSelExport, !hasSel);
+  setToolbarDisabled(btnSelOverlay, !hasSel);
   setToolbarDisabled(btnSelClear, !hasSel && !inPaste);
   setToolbarDisabled(btnSelPaste, !hasClip);
   setToolbarDisabled(btnStampFlipH, !hasClip);
@@ -1559,7 +1587,7 @@ function selectTool(toolName: ToolName): void {
     state.previousTool = toolName;
   }
   if (toolName !== 'select') {
-    state.exportAfterSelect = false;
+    state.afterSelectAction = '';
   }
   state.tool = toolName;
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.tool-btn')) {
@@ -1713,6 +1741,9 @@ onToolbarAction(btnSelExport, () => {
   const sel = state.selection;
   if (!sel) return;
   openExportWithBounds(sel.x, sel.y, Math.min(MAX_EXPORT_W, sel.w), Math.min(MAX_EXPORT_H, sel.h));
+});
+onToolbarAction(btnSelOverlay, () => {
+  openOverlayFromSelection();
 });
 onToolbarAction(btnSelClear, () => clearSelectionOrPaste());
 onToolbarAction(btnSelPaste, () => {
@@ -2197,7 +2228,7 @@ byId<HTMLButtonElement>('btn-exp-1080').addEventListener('click', () => {
   inputExpH.value = '1080';
 });
 byId<HTMLButtonElement>('btn-exp-select').addEventListener('click', () => {
-  state.exportAfterSelect = true;
+  state.afterSelectAction = 'export';
   exportDialog.close('select');
   selectTool('select');
   showToast('Drag across the canvas to select an export area');
@@ -2273,13 +2304,249 @@ exportForm.addEventListener('submit', (e) => {
   a.remove();
 });
 
+// --- Copy Button Invoker Commands & Overlay URL Modal ---
+interface CommandInvokerEvent extends Event {
+  command: string;
+  source: Element | null;
+}
+
+const copyTimers = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
+let lastCopyLiveMsg = '';
+
+function reportCopyOutcome(button: HTMLButtonElement, ok: boolean): void {
+  const tip = button.nextElementSibling;
+  if (!(tip instanceof HTMLElement)) return;
+  const prevTimer = copyTimers.get(button);
+  if (prevTimer !== undefined) clearTimeout(prevTimer);
+
+  button.removeAttribute('data-copied');
+  button.removeAttribute('data-failed');
+  let msg = ok ? 'Copied' : 'Copy failed';
+  if (msg === lastCopyLiveMsg) msg += '\u00A0';
+  lastCopyLiveMsg = msg;
+
+  tip.textContent = '';
+  void button.offsetWidth;
+  button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+  requestAnimationFrame(() => {
+    tip.textContent = msg;
+  });
+
+  copyTimers.set(
+    button,
+    setTimeout(() => {
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      tip.textContent = '';
+    }, 2000)
+  );
+}
+
+function legacyCopy(text: string): boolean {
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.setAttribute('readonly', '');
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } finally {
+    field.remove();
+  }
+}
+
+async function copyFromCommand(button: HTMLButtonElement, target: HTMLElement): Promise<void> {
+  const text =
+    target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
+      ? target.value
+      : target.innerText.trim();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    reportCopyOutcome(button, true);
+  } catch {
+    if (legacyCopy(text)) {
+      reportCopyOutcome(button, true);
+    } else {
+      reportCopyOutcome(button, false);
+    }
+  }
+}
+
+function initCopyCommandHandler(): void {
+  if ('CommandEvent' in window) {
+    document.addEventListener(
+      'command',
+      (event) => {
+        const ce = event as CommandInvokerEvent;
+        if (!ce.command?.startsWith('--copy')) return;
+        if (ce.source instanceof HTMLButtonElement && ce.target instanceof HTMLElement) {
+          void copyFromCommand(ce.source, ce.target);
+        }
+      },
+      true
+    );
+    return;
+  }
+
+  document.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
+    const button = event.target.closest<HTMLButtonElement>('button[command^="--copy"]');
+    if (!button) return;
+    const targetId = button.getAttribute('commandfor');
+    if (!targetId) return;
+    const target = document.getElementById(targetId);
+    if (target) {
+      void copyFromCommand(button, target);
+    }
+  });
+}
+
+function populateOverlayFromViewport(): void {
+  const centerX = state.camX + BigInt(Math.floor(state.viewW / 2));
+  const centerY = state.camY + BigInt(Math.floor(state.viewH / 2));
+  if (isNearActiveBookmark(centerX, centerY)) {
+    inputOvTarget.value = state.activeTag === 'origin' ? '#origin' : `#${state.activeTag}`;
+  } else {
+    inputOvTarget.value = `${centerX},${centerY}`;
+  }
+  inputOvW.value = String(Math.min(MAX_EXPORT_W, state.viewW));
+  inputOvH.value = String(Math.min(MAX_EXPORT_H, state.viewH));
+  inputOvAnchor.value = 'center';
+  refreshOverlayURL();
+}
+
+function populateOverlayFromSelection(): boolean {
+  const sel = state.selection;
+  if (!sel) return false;
+  inputOvTarget.value = `${sel.x},${sel.y}`;
+  inputOvW.value = String(Math.min(MAX_EXPORT_W, sel.w));
+  inputOvH.value = String(Math.min(MAX_EXPORT_H, sel.h));
+  inputOvAnchor.value = 'tl';
+  refreshOverlayURL();
+  return true;
+}
+
+function openOverlayFromSelection(): void {
+  if (!populateOverlayFromSelection()) return;
+  overlayDialog.showModal();
+}
+
+function refreshOverlayURL(): void {
+  const target = inputOvTarget.value.trim();
+  const w = Number(inputOvW.value.trim());
+  const h = Number(inputOvH.value.trim());
+
+  inputOvTarget.removeAttribute('aria-invalid');
+  inputOvW.removeAttribute('aria-invalid');
+  inputOvH.removeAttribute('aria-invalid');
+
+  if (!target) {
+    inputOvTarget.setAttribute('aria-invalid', 'true');
+    overlayError.textContent = 'Enter a #hashtag or 64-bit x,y coordinate.';
+    overlayError.hidden = false;
+    overlayDimsHint.textContent = '';
+    return;
+  }
+  if (!Number.isInteger(w) || w < 1 || w > MAX_EXPORT_W) {
+    inputOvW.setAttribute('aria-invalid', 'true');
+    overlayError.textContent = `Width must be between 1 and ${MAX_EXPORT_W}.`;
+    overlayError.hidden = false;
+    overlayDimsHint.textContent = '';
+    return;
+  }
+  if (!Number.isInteger(h) || h < 1 || h > MAX_EXPORT_H) {
+    inputOvH.setAttribute('aria-invalid', 'true');
+    overlayError.textContent = `Height must be between 1 and ${MAX_EXPORT_H}.`;
+    overlayError.hidden = false;
+    overlayDimsHint.textContent = '';
+    return;
+  }
+
+  overlayError.hidden = true;
+  const anchor: OverlayAnchor = inputOvAnchor.value === 'tl' ? 'tl' : 'center';
+  const built = buildOverlayURL(window.location.origin, {
+    target,
+    viewW: w,
+    viewH: h,
+    bg: optOvTrans.checked ? 'transparent' : '#ffffff',
+    fit: (inputOvFit.value as OverlayFit) || 'contain',
+    anchor,
+    cursors: optOvCursors.checked,
+    hud: optOvHud.checked,
+  });
+  inputOvUrl.value = built;
+  btnOvOpen.href = built;
+
+  try {
+    const u = new URL(built);
+    const parsed = parseOverlayURL(u.pathname, u.search, u.hash);
+    const endX = parsed.camX + BigInt(parsed.viewW - 1);
+    const endY = parsed.camY + BigInt(parsed.viewH - 1);
+    let hintText = `Live rect: (${parsed.camX}, ${parsed.camY}) → (${endX}, ${endY}) · ${parsed.viewW}×${parsed.viewH}`;
+    if (parsed.viewW < 400 && parsed.viewH < 300) {
+      const mult = Math.max(1, Math.min(8, Math.floor(Math.min(1280 / parsed.viewW, 720 / parsed.viewH))));
+      if (mult > 1) {
+        hintText += ` · OBS ${mult}×: ${parsed.viewW * mult}×${parsed.viewH * mult}`;
+      }
+    }
+    overlayDimsHint.textContent = hintText;
+  } catch {
+    overlayDimsHint.textContent = '';
+  }
+}
+
+byId<HTMLButtonElement>('btn-overlay-open').addEventListener('click', () => {
+  if (!populateOverlayFromSelection()) {
+    populateOverlayFromViewport();
+  }
+});
+byId<HTMLButtonElement>('btn-ov-viewport').addEventListener('click', populateOverlayFromViewport);
+byId<HTMLButtonElement>('btn-ov-selection').addEventListener('click', () => {
+  if (!populateOverlayFromSelection()) {
+    showToast('Draw a marquee selection first');
+  }
+});
+byId<HTMLButtonElement>('btn-ov-select').addEventListener('click', () => {
+  state.afterSelectAction = 'overlay';
+  overlayDialog.close('select');
+  selectTool('select');
+  showToast('Drag any rectangle on the canvas to create a live overlay URL');
+});
+byId<HTMLButtonElement>('btn-ov-800').addEventListener('click', () => {
+  inputOvW.value = '800';
+  inputOvH.value = '600';
+  refreshOverlayURL();
+});
+byId<HTMLButtonElement>('btn-ov-720').addEventListener('click', () => {
+  inputOvW.value = '1280';
+  inputOvH.value = '720';
+  refreshOverlayURL();
+});
+byId<HTMLButtonElement>('btn-ov-1080').addEventListener('click', () => {
+  inputOvW.value = '1920';
+  inputOvH.value = '1080';
+  refreshOverlayURL();
+});
+for (const el of [inputOvTarget, inputOvW, inputOvH, inputOvFit, inputOvAnchor, optOvTrans, optOvCursors, optOvHud]) {
+  el.addEventListener('input', refreshOverlayURL);
+  el.addEventListener('change', refreshOverlayURL);
+}
+overlayForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  refreshOverlayURL();
+});
+
 // --- Startup ---
 initDialogFallbacks();
+initCopyCommandHandler();
 initToolbarRovingFallback(clipboardToolbar);
 buildPalette();
 selectTool('pencil');
 updateClipboardUI();
 populateExportViewport();
+populateOverlayFromViewport();
 
 const ro = new ResizeObserver(() => updateViewportDimensions());
 ro.observe(stageFrame);

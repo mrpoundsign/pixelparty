@@ -824,6 +824,94 @@ input[aria-invalid="true"] {
   margin-top: 0.25rem;
 }
 
+.dialog-select {
+  font: inherit;
+  font-size: max(1rem, 1em);
+  padding: 0.45rem 0.6rem;
+  min-height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+.dialog-check-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-block-end: 0.9rem;
+}
+
+.dialog-check-group .checkbox-row {
+  margin-top: 0;
+}
+
+.copy-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.copy-row input {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+}
+
+.copy-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.copy-button {
+  min-inline-size: 24px;
+  min-block-size: 40px;
+}
+
+.copy-tip {
+  position: absolute;
+  inset-block-end: calc(100% + 6px);
+  inset-inline-end: 0;
+  padding: 0.2rem 0.5rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.92);
+  color: #f8fafc;
+  font-size: 0.75rem;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .copy-tip {
+    transition: opacity 140ms ease;
+  }
+}
+
+.copy-button[data-copied] + .copy-tip,
+.copy-button[data-failed] + .copy-tip {
+  opacity: 1;
+}
+
+.copy-button[data-copied] + .copy-tip::before {
+  content: "✓ ";
+}
+
+.copy-button[data-failed] + .copy-tip::before {
+  content: "! ";
+}
+
+.dialog-link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
 .help-list {
   margin: 0 0 0.75rem 0;
   padding-left: 1.1rem;

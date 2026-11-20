@@ -910,6 +910,210 @@ function buildStampBatches(buf, originX, originY, bounds, transparentWhite, maxB
   return { batches, totalPixels, clippedPixels };
 }
 
+// web/src/overlay-url.ts
+var DEFAULT_OVERLAY_W = MAX_VIEWPORT_W;
+var DEFAULT_OVERLAY_H = MAX_VIEWPORT_H;
+function safeDecode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+function clampOverlayDim(val, max) {
+  if (!Number.isFinite(val)) return 1;
+  const n = Math.trunc(val);
+  if (n < 1) return 1;
+  if (n > max) return max;
+  return n;
+}
+function parseViewportToken(raw) {
+  const m = /^\s*(\d{1,5})\s*[xX.×]\s*(\d{1,5})\s*$/.exec(raw);
+  if (!m) return null;
+  const w = clampOverlayDim(Number(m[1]), MAX_EXPORT_W);
+  const h = clampOverlayDim(Number(m[2]), MAX_EXPORT_H);
+  return { w, h };
+}
+function parseCoordsToken(raw) {
+  const cleaned = raw.trim().replace(/^@/, "");
+  const parts = cleaned.split(",");
+  if (parts.length !== 2) return null;
+  const xs = parts[0].trim();
+  const ys = parts[1].trim();
+  if (!/^-?\d+$/.test(xs) || !/^-?\d+$/.test(ys)) return null;
+  return {
+    x: clampWorld(BigInt(xs)),
+    y: clampWorld(BigInt(ys))
+  };
+}
+function parseTargetToken(raw) {
+  const cleaned = safeDecode(raw).trim().replace(/^#+/, "").trim();
+  if (!cleaned || cleaned.toLowerCase() === "origin") {
+    return { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+  }
+  const coords = parseCoordsToken(cleaned);
+  if (coords) {
+    return { x: coords.x, y: coords.y, tag: "", isOrigin: false };
+  }
+  const bm = hashBookmark(cleaned);
+  if (!bm) return null;
+  return { x: bm.x, y: bm.y, tag: bm.tag, isOrigin: false };
+}
+function parseRangeToken(raw) {
+  const cleaned = safeDecode(raw).trim();
+  const parts = cleaned.split("..");
+  if (parts.length !== 2) return null;
+  const a = parseCoordsToken(parts[0]);
+  const b = parseCoordsToken(parts[1]);
+  if (!a || !b) return null;
+  const minX = a.x < b.x ? a.x : b.x;
+  const maxX = a.x < b.x ? b.x : a.x;
+  const minY = a.y < b.y ? a.y : b.y;
+  const maxY = a.y < b.y ? b.y : a.y;
+  const rawW = maxX - minX + 1n;
+  const rawH = maxY - minY + 1n;
+  const maxW = BigInt(MAX_EXPORT_W);
+  const maxH = BigInt(MAX_EXPORT_H);
+  const w = Number(rawW > maxW ? maxW : rawW);
+  const h = Number(rawH > maxH ? maxH : rawH);
+  return { x: minX, y: minY, w, h };
+}
+function parseBgParam(raw) {
+  if (!raw) return "#ffffff";
+  const s = raw.trim().toLowerCase();
+  if (!s || s === "white") return "#ffffff";
+  if (s === "transparent" || s === "none" || s === "clear") return "transparent";
+  const hex = /^#?([0-9a-f]{6})$/.exec(s);
+  if (hex) return `#${hex[1]}`;
+  return "#ffffff";
+}
+function parseFitParam(raw) {
+  switch ((raw || "").trim().toLowerCase()) {
+    case "cover":
+      return "cover";
+    case "fill":
+      return "fill";
+    case "pixel":
+      return "pixel";
+    default:
+      return "contain";
+  }
+}
+function clampCamCoord(v, span) {
+  let out = clampWorld(v);
+  const limit = MAX_WORLD - BigInt(span) + 1n;
+  if (out > limit) out = limit;
+  if (out < MIN_WORLD) out = MIN_WORLD;
+  return out;
+}
+function isTruthyFlag(val) {
+  if (!val) return false;
+  const s = val.trim().toLowerCase();
+  return s === "1" || s === "true" || s === "yes";
+}
+function parseOverlayURL(pathname, search, hash) {
+  const afterOverlay = pathname.replace(/^\/overlay\/?/i, "");
+  const pathSegs = afterOverlay.split("/").map((s) => safeDecode(s).trim()).filter((s) => s.length > 0);
+  const hashBody = hash.trim().replace(/^#+/, "").trim();
+  const hashSegs = hashBody ? hashBody.split("/").map((s) => safeDecode(s).trim()).filter((s) => s.length > 0) : [];
+  const params = new URLSearchParams(search);
+  let dims = null;
+  let target = null;
+  let defaultAnchor = "center";
+  const qRect = params.get("rect");
+  const range = (qRect ? parseRangeToken(qRect) : null) ?? (pathSegs.length >= 1 ? parseRangeToken(pathSegs[0]) : null) ?? (hashSegs.length >= 1 ? parseRangeToken(hashSegs[0]) : null);
+  if (range) {
+    target = { x: range.x, y: range.y, tag: "", isOrigin: false };
+    dims = { w: range.w, h: range.h };
+    defaultAnchor = "tl";
+  }
+  const qw = params.get("w");
+  const qh = params.get("h");
+  if (!dims && qw !== null && qh !== null && /^\d{1,5}$/.test(qw.trim()) && /^\d{1,5}$/.test(qh.trim())) {
+    dims = {
+      w: clampOverlayDim(Number(qw.trim()), MAX_EXPORT_W),
+      h: clampOverlayDim(Number(qh.trim()), MAX_EXPORT_H)
+    };
+  }
+  if (!dims) {
+    const qv = params.get("v") ?? params.get("view") ?? params.get("viewport");
+    if (qv) dims = parseViewportToken(qv);
+  }
+  if (!dims && pathSegs.length >= 2) {
+    dims = parseViewportToken(pathSegs[1]);
+  }
+  if (!dims && pathSegs.length === 1) {
+    dims = parseViewportToken(pathSegs[0]);
+  }
+  if (!dims && hashSegs.length >= 2) {
+    dims = parseViewportToken(hashSegs[1]);
+  }
+  const viewW = dims ? dims.w : DEFAULT_OVERLAY_W;
+  const viewH = dims ? dims.h : DEFAULT_OVERLAY_H;
+  const qx = params.get("x");
+  const qy = params.get("y");
+  if (!target && qx !== null && qy !== null && /^-?\d+$/.test(qx.trim()) && /^-?\d+$/.test(qy.trim())) {
+    target = {
+      x: clampWorld(BigInt(qx.trim())),
+      y: clampWorld(BigInt(qy.trim())),
+      tag: "",
+      isOrigin: false
+    };
+  }
+  if (!target) {
+    const qTag = params.get("tag");
+    if (qTag) target = parseTargetToken(qTag);
+  }
+  if (!target && pathSegs.length >= 1 && parseViewportToken(pathSegs[0]) === null) {
+    target = parseTargetToken(pathSegs[0]);
+  }
+  if (!target && hashSegs.length >= 1) {
+    target = parseTargetToken(hashSegs[0]);
+  }
+  if (!target) {
+    target = { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+  }
+  const rawAnchor = params.get("anchor")?.trim().toLowerCase();
+  const anchor = rawAnchor === "tl" ? "tl" : rawAnchor === "center" ? "center" : defaultAnchor;
+  const rawCamX = anchor === "tl" ? target.x : target.x - BigInt(Math.floor(viewW / 2));
+  const rawCamY = anchor === "tl" ? target.y : target.y - BigInt(Math.floor(viewH / 2));
+  const bg = isTruthyFlag(params.get("transparent")) ? "transparent" : parseBgParam(params.get("bg"));
+  const fit = parseFitParam(params.get("fit"));
+  const cursors = isTruthyFlag(params.get("cursors"));
+  const hud = isTruthyFlag(params.get("hud"));
+  return {
+    targetX: target.x,
+    targetY: target.y,
+    camX: clampCamCoord(rawCamX, viewW),
+    camY: clampCamCoord(rawCamY, viewH),
+    viewW,
+    viewH,
+    tag: target.tag,
+    isOrigin: target.isOrigin,
+    anchor,
+    bg,
+    fit,
+    cursors,
+    hud
+  };
+}
+function buildOverlayURL(origin, opts) {
+  const parsedTarget = parseTargetToken(opts.target) ?? { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+  const w = clampOverlayDim(opts.viewW, MAX_EXPORT_W);
+  const h = clampOverlayDim(opts.viewH, MAX_EXPORT_H);
+  const targetSeg = parsedTarget.tag && !parsedTarget.isOrigin ? encodeURIComponent(parsedTarget.tag) : `${parsedTarget.x},${parsedTarget.y}`;
+  const q = new URLSearchParams();
+  const bg = parseBgParam(opts.bg ?? "#ffffff");
+  if (bg !== "#ffffff") q.set("bg", bg);
+  if (opts.fit && opts.fit !== "contain") q.set("fit", opts.fit);
+  if (opts.anchor && opts.anchor !== "center") q.set("anchor", opts.anchor);
+  if (opts.cursors) q.set("cursors", "1");
+  if (opts.hud) q.set("hud", "1");
+  const query = q.toString();
+  const baseOrigin = origin.replace(/\/+$/, "");
+  return `${baseOrigin}/overlay/${targetSeg}/${w}x${h}${query ? `?${query}` : ""}`;
+}
+
 // web/src/app.ts
 var PALETTE = [
   "#000000",
@@ -968,6 +1172,7 @@ var clipboardToolbar = byId("clipboard-toolbar");
 var btnSelCopy = byId("btn-sel-copy");
 var btnSelCut = byId("btn-sel-cut");
 var btnSelExport = byId("btn-sel-export");
+var btnSelOverlay = byId("btn-sel-overlay");
 var btnSelClear = byId("btn-sel-clear");
 var btnSelPaste = byId("btn-sel-paste");
 var btnStampFlipH = byId("btn-stamp-fliph");
@@ -1013,6 +1218,20 @@ var inputExpH = byId("input-exp-h");
 var exportError = byId("export-error");
 var exportPreviewImg = byId("export-preview-img");
 var exportPlaceholder = byId("export-preview-placeholder");
+var overlayDialog = byId("overlay-dialog");
+var inputOvTarget = byId("input-ov-target");
+var inputOvW = byId("input-ov-w");
+var inputOvH = byId("input-ov-h");
+var inputOvFit = byId("input-ov-fit");
+var inputOvAnchor = byId("input-ov-anchor");
+var optOvTrans = byId("opt-ov-trans");
+var optOvCursors = byId("opt-ov-cursors");
+var optOvHud = byId("opt-ov-hud");
+var inputOvUrl = byId("input-ov-url");
+var overlayDimsHint = byId("overlay-dims-hint");
+var btnOvOpen = byId("btn-ov-open");
+var overlayError = byId("overlay-error");
+var overlayForm = byId("overlay-form");
 var state = {
   username: (localStorage.getItem("pixelparty_username") || "").trim() || "Artist",
   clientId: 0,
@@ -1053,7 +1272,7 @@ var state = {
   panOriginCamY: 0n,
   activePointerId: null,
   selection: null,
-  exportAfterSelect: false,
+  afterSelectAction: "",
   transparentWhite: true,
   hadSelectionBeforeDrag: false
 };
@@ -2057,11 +2276,20 @@ function finishPointerDrag(e, cancelled = false) {
     }
     const [ex, ey] = getConstrainedEnd();
     const sel = normalizeSelection(state.dragStartWX, state.dragStartWY, ex, ey);
-    if (state.exportAfterSelect) {
-      state.exportAfterSelect = false;
+    if (state.afterSelectAction === "export") {
+      state.afterSelectAction = "";
       state.selection = sel;
       updateClipboardUI();
       openExportWithBounds(sel.x, sel.y, Math.min(MAX_EXPORT_W, sel.w), Math.min(MAX_EXPORT_H, sel.h));
+      selectTool("pencil");
+      scheduleRender();
+      return;
+    }
+    if (state.afterSelectAction === "overlay") {
+      state.afterSelectAction = "";
+      state.selection = sel;
+      updateClipboardUI();
+      openOverlayFromSelection();
       selectTool("pencil");
       scheduleRender();
       return;
@@ -2073,7 +2301,7 @@ function finishPointerDrag(e, cancelled = false) {
     } else {
       state.selection = sel;
       updateClipboardUI();
-      showToast(`Selected ${sel.w}\xD7${sel.h} \u2014 click Copy, Cut, or Export`);
+      showToast(`Selected ${sel.w}\xD7${sel.h} \u2014 click Copy, Cut, Export, or Overlay`);
     }
     scheduleRender();
   }
@@ -2131,6 +2359,7 @@ function updateClipboardUI() {
   setToolbarDisabled(btnSelCopy, !hasSel);
   setToolbarDisabled(btnSelCut, !hasSel);
   setToolbarDisabled(btnSelExport, !hasSel);
+  setToolbarDisabled(btnSelOverlay, !hasSel);
   setToolbarDisabled(btnSelClear, !hasSel && !inPaste);
   setToolbarDisabled(btnSelPaste, !hasClip);
   setToolbarDisabled(btnStampFlipH, !hasClip);
@@ -2163,7 +2392,7 @@ function selectTool(toolName) {
     state.previousTool = toolName;
   }
   if (toolName !== "select") {
-    state.exportAfterSelect = false;
+    state.afterSelectAction = "";
   }
   state.tool = toolName;
   for (const btn of document.querySelectorAll(".tool-btn")) {
@@ -2306,6 +2535,9 @@ onToolbarAction(btnSelExport, () => {
   const sel = state.selection;
   if (!sel) return;
   openExportWithBounds(sel.x, sel.y, Math.min(MAX_EXPORT_W, sel.w), Math.min(MAX_EXPORT_H, sel.h));
+});
+onToolbarAction(btnSelOverlay, () => {
+  openOverlayFromSelection();
 });
 onToolbarAction(btnSelClear, () => clearSelectionOrPaste());
 onToolbarAction(btnSelPaste, () => {
@@ -2754,7 +2986,7 @@ byId("btn-exp-1080").addEventListener("click", () => {
   inputExpH.value = "1080";
 });
 byId("btn-exp-select").addEventListener("click", () => {
-  state.exportAfterSelect = true;
+  state.afterSelectAction = "export";
   exportDialog.close("select");
   selectTool("select");
   showToast("Drag across the canvas to select an export area");
@@ -2825,12 +3057,221 @@ exportForm.addEventListener("submit", (e) => {
   a.click();
   a.remove();
 });
+var copyTimers = /* @__PURE__ */ new WeakMap();
+var lastCopyLiveMsg = "";
+function reportCopyOutcome(button, ok) {
+  const tip = button.nextElementSibling;
+  if (!(tip instanceof HTMLElement)) return;
+  const prevTimer = copyTimers.get(button);
+  if (prevTimer !== void 0) clearTimeout(prevTimer);
+  button.removeAttribute("data-copied");
+  button.removeAttribute("data-failed");
+  let msg = ok ? "Copied" : "Copy failed";
+  if (msg === lastCopyLiveMsg) msg += "\xA0";
+  lastCopyLiveMsg = msg;
+  tip.textContent = "";
+  void button.offsetWidth;
+  button.setAttribute(ok ? "data-copied" : "data-failed", "");
+  requestAnimationFrame(() => {
+    tip.textContent = msg;
+  });
+  copyTimers.set(
+    button,
+    setTimeout(() => {
+      button.removeAttribute("data-copied");
+      button.removeAttribute("data-failed");
+      tip.textContent = "";
+    }, 2e3)
+  );
+}
+function legacyCopy(text) {
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand("copy");
+  } finally {
+    field.remove();
+  }
+}
+async function copyFromCommand(button, target) {
+  const text = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ? target.value : target.innerText.trim();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    reportCopyOutcome(button, true);
+  } catch {
+    if (legacyCopy(text)) {
+      reportCopyOutcome(button, true);
+    } else {
+      reportCopyOutcome(button, false);
+    }
+  }
+}
+function initCopyCommandHandler() {
+  if ("CommandEvent" in window) {
+    document.addEventListener(
+      "command",
+      (event) => {
+        const ce = event;
+        if (!ce.command?.startsWith("--copy")) return;
+        if (ce.source instanceof HTMLButtonElement && ce.target instanceof HTMLElement) {
+          void copyFromCommand(ce.source, ce.target);
+        }
+      },
+      true
+    );
+    return;
+  }
+  document.addEventListener("click", (event) => {
+    if (!(event.target instanceof Element)) return;
+    const button = event.target.closest('button[command^="--copy"]');
+    if (!button) return;
+    const targetId = button.getAttribute("commandfor");
+    if (!targetId) return;
+    const target = document.getElementById(targetId);
+    if (target) {
+      void copyFromCommand(button, target);
+    }
+  });
+}
+function populateOverlayFromViewport() {
+  const centerX = state.camX + BigInt(Math.floor(state.viewW / 2));
+  const centerY = state.camY + BigInt(Math.floor(state.viewH / 2));
+  if (isNearActiveBookmark(centerX, centerY)) {
+    inputOvTarget.value = state.activeTag === "origin" ? "#origin" : `#${state.activeTag}`;
+  } else {
+    inputOvTarget.value = `${centerX},${centerY}`;
+  }
+  inputOvW.value = String(Math.min(MAX_EXPORT_W, state.viewW));
+  inputOvH.value = String(Math.min(MAX_EXPORT_H, state.viewH));
+  inputOvAnchor.value = "center";
+  refreshOverlayURL();
+}
+function populateOverlayFromSelection() {
+  const sel = state.selection;
+  if (!sel) return false;
+  inputOvTarget.value = `${sel.x},${sel.y}`;
+  inputOvW.value = String(Math.min(MAX_EXPORT_W, sel.w));
+  inputOvH.value = String(Math.min(MAX_EXPORT_H, sel.h));
+  inputOvAnchor.value = "tl";
+  refreshOverlayURL();
+  return true;
+}
+function openOverlayFromSelection() {
+  if (!populateOverlayFromSelection()) return;
+  overlayDialog.showModal();
+}
+function refreshOverlayURL() {
+  const target = inputOvTarget.value.trim();
+  const w = Number(inputOvW.value.trim());
+  const h = Number(inputOvH.value.trim());
+  inputOvTarget.removeAttribute("aria-invalid");
+  inputOvW.removeAttribute("aria-invalid");
+  inputOvH.removeAttribute("aria-invalid");
+  if (!target) {
+    inputOvTarget.setAttribute("aria-invalid", "true");
+    overlayError.textContent = "Enter a #hashtag or 64-bit x,y coordinate.";
+    overlayError.hidden = false;
+    overlayDimsHint.textContent = "";
+    return;
+  }
+  if (!Number.isInteger(w) || w < 1 || w > MAX_EXPORT_W) {
+    inputOvW.setAttribute("aria-invalid", "true");
+    overlayError.textContent = `Width must be between 1 and ${MAX_EXPORT_W}.`;
+    overlayError.hidden = false;
+    overlayDimsHint.textContent = "";
+    return;
+  }
+  if (!Number.isInteger(h) || h < 1 || h > MAX_EXPORT_H) {
+    inputOvH.setAttribute("aria-invalid", "true");
+    overlayError.textContent = `Height must be between 1 and ${MAX_EXPORT_H}.`;
+    overlayError.hidden = false;
+    overlayDimsHint.textContent = "";
+    return;
+  }
+  overlayError.hidden = true;
+  const anchor = inputOvAnchor.value === "tl" ? "tl" : "center";
+  const built = buildOverlayURL(window.location.origin, {
+    target,
+    viewW: w,
+    viewH: h,
+    bg: optOvTrans.checked ? "transparent" : "#ffffff",
+    fit: inputOvFit.value || "contain",
+    anchor,
+    cursors: optOvCursors.checked,
+    hud: optOvHud.checked
+  });
+  inputOvUrl.value = built;
+  btnOvOpen.href = built;
+  try {
+    const u = new URL(built);
+    const parsed = parseOverlayURL(u.pathname, u.search, u.hash);
+    const endX = parsed.camX + BigInt(parsed.viewW - 1);
+    const endY = parsed.camY + BigInt(parsed.viewH - 1);
+    let hintText = `Live rect: (${parsed.camX}, ${parsed.camY}) \u2192 (${endX}, ${endY}) \xB7 ${parsed.viewW}\xD7${parsed.viewH}`;
+    if (parsed.viewW < 400 && parsed.viewH < 300) {
+      const mult = Math.max(1, Math.min(8, Math.floor(Math.min(1280 / parsed.viewW, 720 / parsed.viewH))));
+      if (mult > 1) {
+        hintText += ` \xB7 OBS ${mult}\xD7: ${parsed.viewW * mult}\xD7${parsed.viewH * mult}`;
+      }
+    }
+    overlayDimsHint.textContent = hintText;
+  } catch {
+    overlayDimsHint.textContent = "";
+  }
+}
+byId("btn-overlay-open").addEventListener("click", () => {
+  if (!populateOverlayFromSelection()) {
+    populateOverlayFromViewport();
+  }
+});
+byId("btn-ov-viewport").addEventListener("click", populateOverlayFromViewport);
+byId("btn-ov-selection").addEventListener("click", () => {
+  if (!populateOverlayFromSelection()) {
+    showToast("Draw a marquee selection first");
+  }
+});
+byId("btn-ov-select").addEventListener("click", () => {
+  state.afterSelectAction = "overlay";
+  overlayDialog.close("select");
+  selectTool("select");
+  showToast("Drag any rectangle on the canvas to create a live overlay URL");
+});
+byId("btn-ov-800").addEventListener("click", () => {
+  inputOvW.value = "800";
+  inputOvH.value = "600";
+  refreshOverlayURL();
+});
+byId("btn-ov-720").addEventListener("click", () => {
+  inputOvW.value = "1280";
+  inputOvH.value = "720";
+  refreshOverlayURL();
+});
+byId("btn-ov-1080").addEventListener("click", () => {
+  inputOvW.value = "1920";
+  inputOvH.value = "1080";
+  refreshOverlayURL();
+});
+for (const el of [inputOvTarget, inputOvW, inputOvH, inputOvFit, inputOvAnchor, optOvTrans, optOvCursors, optOvHud]) {
+  el.addEventListener("input", refreshOverlayURL);
+  el.addEventListener("change", refreshOverlayURL);
+}
+overlayForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  refreshOverlayURL();
+});
 initDialogFallbacks();
+initCopyCommandHandler();
 initToolbarRovingFallback(clipboardToolbar);
 buildPalette();
 selectTool("pencil");
 updateClipboardUI();
 populateExportViewport();
+populateOverlayFromViewport();
 var ro = new ResizeObserver(() => updateViewportDimensions());
 ro.observe(stageFrame);
 updateViewportDimensions();

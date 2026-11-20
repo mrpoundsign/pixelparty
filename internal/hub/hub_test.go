@@ -337,3 +337,88 @@ func TestPresenceGlobalAndBookmarkChat(t *testing.T) {
 	}
 	assertNoOp(t, cM, protocol.OpChatMsg, 150*time.Millisecond)
 }
+
+func TestOverlayReadOnlyClient(t *testing.T) {
+	h, w, srv := setupHubServer(t)
+
+	cA := dialTestClient(t, srv, "alice")
+
+	// Dial read-only overlay WebSocket client.
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?mode=overlay"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ovConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ovConn.CloseNow() })
+
+	op, welcomeFrame := readFrameTimeout(t, ovConn, 2*time.Second)
+	if op != protocol.OpWelcome {
+		t.Fatalf("expected OpWelcome for overlay, got 0x%02x", op)
+	}
+	wm, err := protocol.DecodeWelcome(welcomeFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wm.MaxViewW != coord.MaxExportW || wm.MaxViewH != coord.MaxExportH {
+		t.Fatalf("overlay welcome caps = %dx%d, want %dx%d", wm.MaxViewW, wm.MaxViewH, coord.MaxExportW, coord.MaxExportH)
+	}
+
+	if h.OnlineCount() != 1 {
+		t.Fatalf("OnlineCount = %d, want 1 (overlay excluded)", h.OnlineCount())
+	}
+
+	// Subscribe overlay to 1920x1080 and Alice inside the same region.
+	sendFrame(t, ovConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 1920, ViewH: 1080}))
+	sendFrame(t, cA, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 1200, CamY: 700, ViewW: 800, ViewH: 600}))
+
+	for {
+		pm, err := protocol.DecodePresence(waitForOp(t, cA, protocol.OpPresence, 2*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pm.TotalOnline == 1 && pm.NearbyCount == 1 {
+			break
+		}
+	}
+
+	// Alice draws beyond standard 800x600 but inside overlay's 1920x1080.
+	pb, err := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  1500,
+		BaseY:  900,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 12, G: 34, B: 56}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, cA, pb)
+	bcast, err := protocol.DecodePixelBatch(waitForOp(t, ovConn, protocol.OpPixelBatchBroadcast, 2*time.Second))
+	if err != nil || bcast.BaseX != 1500 || bcast.BaseY != 900 {
+		t.Fatalf("overlay missed broadcast: %+v err=%v", bcast, err)
+	}
+
+	// Overlay attempting to mutate must be rejected cleanly and not modify world pixels.
+	roBatch, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  10,
+		BaseY:  10,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 255, G: 0, B: 0}},
+	})
+	sendFrame(t, ovConn, roBatch)
+	errMsg, err := protocol.DecodeError(waitForOp(t, ovConn, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(errMsg, "read-only") {
+		t.Fatalf("expected read-only error, got (%q, %v)", errMsg, err)
+	}
+
+	pngBytes, err := w.ExportPNG(context.Background(), 10, 10, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("pixel (10,10) mutated by read-only overlay: got %+v", px)
+	}
+}
