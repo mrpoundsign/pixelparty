@@ -1,0 +1,298 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/mrpoundsign/pixelparty/internal/protocol"
+	"github.com/mrpoundsign/pixelparty/internal/raster"
+	"github.com/mrpoundsign/pixelparty/internal/store"
+	"github.com/mrpoundsign/pixelparty/internal/world"
+)
+
+func setupHubServer(t *testing.T) (*Hub, *world.World, *httptest.Server) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := world.New(st, 64, time.Hour)
+	h := New(w, st)
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleWS))
+	t.Cleanup(func() {
+		srv.Close()
+		h.Shutdown()
+		_ = w.Close(context.Background())
+		_ = st.Close()
+	})
+	return h, w, srv
+}
+
+func dialTestClient(t *testing.T, srv *httptest.Server, name string) *websocket.Conn {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+
+	// Consume initial OpWelcome.
+	if op, _ := readFrameTimeout(t, conn, 2*time.Second); op != protocol.OpWelcome {
+		t.Fatalf("expected initial OpWelcome, got 0x%02x", op)
+	}
+	hello, err := protocol.EncodeHello(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, conn, hello)
+	if op, frame := readFrameTimeout(t, conn, 2*time.Second); op != protocol.OpWelcome {
+		t.Fatalf("expected OpWelcome after OpHello, got 0x%02x", op)
+	} else {
+		wm, err := protocol.DecodeWelcome(frame)
+		if err != nil || wm.Username != name {
+			t.Fatalf("unexpected welcome: %+v err=%v", wm, err)
+		}
+	}
+	return conn
+}
+
+func sendFrame(t *testing.T, conn *websocket.Conn, data []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := conn.Write(ctx, websocket.MessageBinary, data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFrameTimeout(t *testing.T, conn *websocket.Conn, timeout time.Duration) (uint8, []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	return data[0], data
+}
+
+func waitForOp(t *testing.T, conn *websocket.Conn, wantOp uint8, timeout time.Duration) []byte {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Until(deadline))
+		_, data, err := conn.Read(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("waiting for op 0x%02x failed: %v", wantOp, err)
+		}
+		if data[0] == wantOp {
+			return data
+		}
+	}
+	t.Fatalf("timed out waiting for op 0x%02x", wantOp)
+	return nil
+}
+
+func assertNoOp(t *testing.T, conn *websocket.Conn, forbidOp uint8, wait time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Until(deadline))
+		_, data, err := conn.Read(ctx)
+		cancel()
+		if err != nil {
+			return
+		}
+		if data[0] == forbidOp {
+			t.Fatalf("unexpectedly received forbidden op 0x%02x", forbidOp)
+		}
+	}
+}
+
+func TestSpatialBroadcastBulkLoadAndIsolation(t *testing.T) {
+	_, _, srv := setupHubServer(t)
+
+	cA := dialTestClient(t, srv, "alice")
+	cB := dialTestClient(t, srv, "bob")
+	cFar := dialTestClient(t, srv, "faraway")
+
+	// Viewport clamping test: send 5000x5000 -> works safely clamped to 800x600.
+	sendFrame(t, cA, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 5000, ViewH: 5000}))
+	sendFrame(t, cB, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 800, ViewH: 600}))
+	sendFrame(t, cFar, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 100000, CamY: 100000, ViewW: 800, ViewH: 600}))
+
+	waitForOp(t, cA, protocol.OpPresence, 2*time.Second)
+	waitForOp(t, cB, protocol.OpPresence, 2*time.Second)
+	waitForOp(t, cFar, protocol.OpPresence, 2*time.Second)
+
+	// Client A draws pixels and a circle -> Client B receives both, Far does not.
+	pb, err := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  10,
+		BaseY:  10,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 255, G: 0, B: 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, cA, pb)
+	pbFrame := waitForOp(t, cB, protocol.OpPixelBatchBroadcast, 2*time.Second)
+	if decoded, err := protocol.DecodePixelBatch(pbFrame); err != nil || decoded.BaseX != 10 {
+		t.Fatalf("bad OpPixelBatchBroadcast: %+v err=%v", decoded, err)
+	}
+
+	shape, err := protocol.EncodeShape(protocol.ShapeMsg{
+		Tool: uint8(raster.ToolCircle),
+		X0:   20, Y0: 20, X1: 30, Y1: 30,
+		R: 0, G: 128, B: 255, Size: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, cA, shape)
+	shFrame := waitForOp(t, cB, protocol.OpShapeBroadcast, 2*time.Second)
+	if decoded, err := protocol.DecodeShape(shFrame); err != nil || decoded.Tool != uint8(raster.ToolCircle) || decoded.Size != 4 {
+		t.Fatalf("bad OpShapeBroadcast: %+v err=%v", decoded, err)
+	}
+	assertNoOp(t, cFar, protocol.OpShapeBroadcast, 150*time.Millisecond)
+
+	// Client C joins later at (0,0) and receives compact OpChunkSparse with pixel (10,10) red.
+	cC := dialTestClient(t, srv, "charlie")
+	sendFrame(t, cC, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 800, ViewH: 600}))
+	sparseFrame := waitForOp(t, cC, protocol.OpChunkSparse, 2*time.Second)
+	sp, err := protocol.DecodeChunkSparse(sparseFrame)
+	if err != nil || sp.CX != 0 || sp.CY != 0 {
+		t.Fatalf("unexpected chunk sparse: cx=%d cy=%d err=%v", sp.CX, sp.CY, err)
+	}
+	foundRed := false
+	for _, px := range sp.Pixels {
+		if px.LX == 10 && px.LY == 10 && px.R == 255 && px.G == 0 && px.B == 0 {
+			foundRed = true
+			break
+		}
+	}
+	if !foundRed {
+		t.Fatalf("expected red pixel at (10,10) in OpChunkSparse, got %+v", sp.Pixels)
+	}
+}
+
+func TestStrokeCursorAndDenseBulkPNG(t *testing.T) {
+	_, _, srv := setupHubServer(t)
+
+	cA := dialTestClient(t, srv, "alice")
+	cB := dialTestClient(t, srv, "bob")
+
+	sendFrame(t, cA, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 100, CamY: 200, ViewW: 800, ViewH: 600}))
+	sendFrame(t, cB, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 100, CamY: 200, ViewW: 800, ViewH: 600}))
+	waitForOp(t, cA, protocol.OpPresence, 2*time.Second)
+	waitForOp(t, cB, protocol.OpPresence, 2*time.Second)
+
+	// Stroke polyline
+	stFrame, err := protocol.EncodeStroke(protocol.StrokeMsg{
+		Size:  4,
+		R:     10,
+		G:     200,
+		B:     30,
+		BaseX: 110,
+		BaseY: 210,
+		Points: []protocol.StrokeDelta{
+			{DX: 0, DY: 0},
+			{DX: 12, DY: 6},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, cA, stFrame)
+	stCast := waitForOp(t, cB, protocol.OpStrokeBroadcast, 2*time.Second)
+	decodedStroke, err := protocol.DecodeStroke(stCast)
+	if err != nil || decodedStroke.Size != 4 || len(decodedStroke.Points) != 2 {
+		t.Fatalf("bad OpStrokeBroadcast: %+v err=%v", decodedStroke, err)
+	}
+
+	// Viewport-relative cursor -> world coords in broadcast
+	sendFrame(t, cA, protocol.EncodeCursor(protocol.CursorMsg{DX: 50, DY: 75, R: 1, G: 2, B: 3}))
+	curCast := waitForOp(t, cB, protocol.OpCursorBroadcast, 2*time.Second)
+	decodedCur, err := protocol.DecodeCursorBroadcast(curCast)
+	if err != nil || decodedCur.X != 150 || decodedCur.Y != 275 {
+		t.Fatalf("unexpected OpCursorBroadcast coords: %+v err=%v", decodedCur, err)
+	}
+
+	// Large filled rect (> 200 pixels) triggers bulk OpChunkPNG for late joiner.
+	rectFrame, err := protocol.EncodeShape(protocol.ShapeMsg{
+		Tool: uint8(raster.ToolRectFilled),
+		X0:   120, Y0: 220, X1: 145, Y1: 245,
+		R: 40, G: 50, B: 60, Size: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, cA, rectFrame)
+	waitForOp(t, cB, protocol.OpShapeBroadcast, 2*time.Second)
+
+	cC := dialTestClient(t, srv, "charlie")
+	sendFrame(t, cC, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 100, CamY: 200, ViewW: 800, ViewH: 600}))
+	pngFrame := waitForOp(t, cC, protocol.OpChunkPNG, 2*time.Second)
+	snap, err := protocol.DecodeChunkPNG(pngFrame)
+	if err != nil || snap.CX != 0 || snap.CY != 0 {
+		t.Fatalf("unexpected OpChunkPNG: %+v err=%v", snap, err)
+	}
+	img, err := png.Decode(bytes.NewReader(snap.PNG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px := color.RGBAModel.Convert(img.At(125, 225)).(color.RGBA); px != (color.RGBA{40, 50, 60, 255}) {
+		t.Fatalf("dense chunk PNG at (125,225) = %+v, want (40,50,60,255)", px)
+	}
+}
+
+func TestRegionalChat3x3Boundary(t *testing.T) {
+	_, _, srv := setupHubServer(t)
+
+	c0 := dialTestClient(t, srv, "edgeLeft")
+	c1 := dialTestClient(t, srv, "edgeRight")
+	cFar := dialTestClient(t, srv, "distant")
+
+	// Center at (2040, 0) -> region (0, 0)
+	sendFrame(t, c0, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 2040 - 400, CamY: -300, ViewW: 800, ViewH: 600}))
+	// Center at (2060, 0) -> region (1, 0) (adjacent across seam!)
+	sendFrame(t, c1, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 2060 - 400, CamY: -300, ViewW: 800, ViewH: 600}))
+	// Center at (10000, 0) -> region (4, 0) (outside 3x3 neighborhood)
+	sendFrame(t, cFar, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 10000 - 400, CamY: -300, ViewW: 800, ViewH: 600}))
+
+	waitForOp(t, c0, protocol.OpChatHistory, 2*time.Second)
+	waitForOp(t, c1, protocol.OpChatHistory, 2*time.Second)
+	waitForOp(t, cFar, protocol.OpChatHistory, 2*time.Second)
+
+	chatFrame, err := protocol.EncodeChatSend("hello across region boundary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, c0, chatFrame)
+
+	msg0 := waitForOp(t, c0, protocol.OpChatMsg, 2*time.Second)
+	msg1 := waitForOp(t, c1, protocol.OpChatMsg, 2*time.Second)
+	d0, err := protocol.DecodeChatMsg(msg0)
+	if err != nil || d0.Message != "hello across region boundary" {
+		t.Fatalf("unexpected c0 chat msg: %+v err=%v", d0, err)
+	}
+	d1, err := protocol.DecodeChatMsg(msg1)
+	if err != nil || d1.Message != "hello across region boundary" || d1.Username != "edgeLeft" {
+		t.Fatalf("unexpected c1 chat msg: %+v err=%v", d1, err)
+	}
+	assertNoOp(t, cFar, protocol.OpChatMsg, 150*time.Millisecond)
+}

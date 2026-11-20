@@ -1,0 +1,275 @@
+package world
+
+import (
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"image/png"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mrpoundsign/pixelparty/internal/coord"
+	"github.com/mrpoundsign/pixelparty/internal/store"
+)
+
+func openTestWorld(t *testing.T, maxCached int) (*World, *store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "world.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(st, maxCached, time.Hour)
+	t.Cleanup(func() {
+		_ = w.Close(context.Background())
+		_ = st.Close()
+	})
+	return w, st
+}
+
+func TestNegativeBoundaryExtremeCoordsAndLRUEviction(t *testing.T) {
+	ctx := context.Background()
+	// Small LRU cache of 2 chunks to force eviction + DB roundtrip.
+	w, _ := openTestWorld(t, 2)
+
+	ext := int64(-9000000000000000000)
+	ops := []PixelOp{
+		{X: -1, Y: -1, R: 255, G: 0, B: 0},       // chunk (-1, -1)
+		{X: 0, Y: 0, R: 0, G: 255, B: 0},         // chunk (0, 0)
+		{X: ext, Y: ext + 5, R: 0, G: 0, B: 255}, // forces eviction of chunk (-1, -1)
+	}
+	touched, err := w.ApplyPixels(ctx, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(touched) != 3 {
+		t.Fatalf("expected 3 touched chunks, got %d", len(touched))
+	}
+	if got := w.CachedChunkCount(); got != 2 {
+		t.Fatalf("expected LRU cache size 2, got %d", got)
+	}
+
+	// Reload chunk (-1, -1) from SQLite and verify (-1, -1) local (255, 255) is red.
+	snap, ok, err := w.GetChunkPNG(ctx, coord.ChunkKey{CX: -1, CY: -1})
+	if err != nil || !ok {
+		t.Fatalf("GetChunkPNG(-1,-1) got ok=%v err=%v", ok, err)
+	}
+	img, err := png.Decode(bytes.NewReader(snap.PNG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := color.RGBAModel.Convert(img.At(255, 255)).(color.RGBA); c != (color.RGBA{255, 0, 0, 255}) {
+		t.Fatalf("pixel (255,255) in chunk (-1,-1) = %+v, want red", c)
+	}
+	if c := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); c != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("blank pixel in chunk (-1,-1) = %+v, want white", c)
+	}
+
+	// Non-existent chunk returns ok=false.
+	_, ok, err = w.GetChunkPNG(ctx, coord.ChunkKey{CX: 999, CY: 999})
+	if err != nil || ok {
+		t.Fatalf("expected empty chunk to return ok=false, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestExportPNGStitchingAndValidation(t *testing.T) {
+	ctx := context.Background()
+	w, _ := openTestWorld(t, 64)
+
+	// Draw into chunk (-1, -1) at (-2, -2) and flush to DB, then draw live dirty pixel at (1, 1) in chunk (0, 0),
+	// leaving chunks (-1, 0) and (0, -1) blank.
+	if _, err := w.ApplyPixels(ctx, []PixelOp{{X: -2, Y: -2, R: 12, G: 34, B: 56}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.FlushDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ApplyPixels(ctx, []PixelOp{{X: 1, Y: 1, R: 200, G: 100, B: 50}}); err != nil {
+		t.Fatal(err)
+	}
+
+	pngData, err := w.ExportPNG(ctx, -4, -4, 8, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.Bounds().Dx() != 8 || img.Bounds().Dy() != 8 {
+		t.Fatalf("export size = %v, want 8x8", img.Bounds())
+	}
+
+	// (-2, -2) relative to (-4, -4) is (2, 2)
+	if c := color.RGBAModel.Convert(img.At(2, 2)).(color.RGBA); c != (color.RGBA{12, 34, 56, 255}) {
+		t.Fatalf("export pixel at (2,2) = %+v, want (12,34,56,255)", c)
+	}
+	// (1, 1) relative to (-4, -4) is (5, 5)
+	if c := color.RGBAModel.Convert(img.At(5, 5)).(color.RGBA); c != (color.RGBA{200, 100, 50, 255}) {
+		t.Fatalf("export pixel at (5,5) = %+v, want (200,100,50,255)", c)
+	}
+	// Unpainted pixel (0, 0) -> white
+	if c := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); c != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("export pixel at (0,0) = %+v, want white", c)
+	}
+
+	// Validation checks
+	for _, bad := range [][2]int{{0, 10}, {10, 0}, {1921, 100}, {100, 1081}} {
+		if _, err := w.ExportPNG(ctx, 0, 0, bad[0], bad[1]); err == nil {
+			t.Fatalf("expected ExportPNG(%dx%d) to fail", bad[0], bad[1])
+		}
+	}
+	if _, err := w.ExportPNG(ctx, 0, 0, 1920, 1080); err != nil {
+		t.Fatalf("max 1920x1080 export failed: %v", err)
+	}
+}
+
+func TestSparseStoragePalettedPNGAndBlankPruning(t *testing.T) {
+	ctx := context.Background()
+	w, st := openTestWorld(t, 64)
+
+	// 1. Lightly touched chunk (<= 200 pixels) stores as compact "PPS1" sparse blob.
+	if _, err := w.ApplyPixels(ctx, []PixelOp{
+		{X: 5, Y: 6, R: 220, G: 30, B: 40},
+		{X: 7, Y: 8, R: 10, G: 20, B: 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.FlushDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok, err := st.GetChunk(ctx, 0, 0)
+	if err != nil || !ok {
+		t.Fatalf("GetChunk(0,0) got ok=%v err=%v", ok, err)
+	}
+	if !bytes.HasPrefix(rec.PNG, SparseMagic[:]) || len(rec.PNG) != 6+2*5 {
+		t.Fatalf("expected 16-byte PPS1 sparse blob, got len=%d prefix=%q", len(rec.PNG), rec.PNG[:min(4, len(rec.PNG))])
+	}
+
+	// Wire snapshot should use WireSparse.
+	ws, ok, err := w.GetChunkWire(ctx, coord.ChunkKey{CX: 0, CY: 0})
+	if err != nil || !ok || ws.Kind != WireSparse || len(ws.Sparse) != 2 {
+		t.Fatalf("expected WireSparse with 2 pixels, got ok=%v kind=%d len=%d err=%v", ok, ws.Kind, len(ws.Sparse), err)
+	}
+
+	// 2. Erase both pixels back to white -> flush deletes row from SQLite.
+	if _, err := w.ApplyPixels(ctx, []PixelOp{
+		{X: 5, Y: 6, R: 255, G: 255, B: 255},
+		{X: 7, Y: 8, R: 255, G: 255, B: 255},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.FlushDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.GetChunk(ctx, 0, 0); err != nil || ok {
+		t.Fatalf("expected erased blank chunk row to be pruned from SQLite, got ok=%v err=%v", ok, err)
+	}
+
+	// 3. Dense chunk (> 1024 pixels, 2 colors) promotes to dense RAM and encodes as paletted PNG.
+	var ops []PixelOp
+	for y := int64(0); y < 40; y++ {
+		for x := int64(0); x < 40; x++ {
+			ops = append(ops, PixelOp{X: 256 + x, Y: y, R: 12, G: 34, B: 56})
+		}
+	}
+	if _, err := w.ApplyPixels(ctx, ops); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.FlushDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec1, ok, err := st.GetChunk(ctx, 1, 0)
+	if err != nil || !ok {
+		t.Fatalf("GetChunk(1,0) got ok=%v err=%v", ok, err)
+	}
+	if bytes.HasPrefix(rec1.PNG, SparseMagic[:]) {
+		t.Fatalf("expected PNG for 1600-pixel chunk")
+	}
+	decImg, err := png.Decode(bytes.NewReader(rec1.PNG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, isPaletted := decImg.(*image.Paletted); !isPaletted {
+		t.Fatalf("expected adaptive encoder to produce *image.Paletted PNG, got %T", decImg)
+	}
+	if c := color.RGBAModel.Convert(decImg.At(10, 10)).(color.RGBA); c != (color.RGBA{12, 34, 56, 255}) {
+		t.Fatalf("decoded paletted pixel = %+v, want (12,34,56,255)", c)
+	}
+}
+
+func TestLegacyRGBAPNGBackwardCompatibilityAndConcurrentStress(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed a legacy 32-bit RGBA PNG directly into SQLite before opening World.
+	legacy := image.NewRGBA(image.Rect(0, 0, coord.ChunkSize, coord.ChunkSize))
+	for i := range legacy.Pix {
+		legacy.Pix[i] = 255
+	}
+	off := legacy.PixOffset(42, 99)
+	legacy.Pix[off], legacy.Pix[off+1], legacy.Pix[off+2] = 9, 80, 200
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertChunks(ctx, []store.ChunkRecord{
+		{CX: -3, CY: 4, Version: 7, UpdatedAt: 123, PNG: buf.Bytes()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := New(st, 64, time.Hour)
+	defer w.Close(context.Background())
+
+	// Verify World reads legacy PNG seamlessly in ExportPNG and GetExistingChunksInRect.
+	exp, err := w.ExportPNG(ctx, coord.ChunkOrigin(-3)+40, coord.ChunkOrigin(4)+95, 8, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(exp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := color.RGBAModel.Convert(img.At(2, 4)).(color.RGBA); c != (color.RGBA{9, 80, 200, 255}) {
+		t.Fatalf("legacy chunk export pixel = %+v, want (9,80,200,255)", c)
+	}
+
+	// Concurrent ApplyPixels + FlushDirty + GetExistingChunksInRect stress (verified with -race).
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for step := 0; step < 30; step++ {
+				x := int64(worker*20 + step%15)
+				y := int64(step)
+				if _, err := w.ApplyPixels(ctx, []PixelOp{{X: x, Y: y, R: uint8(worker * 30), G: uint8(step), B: 99}}); err != nil {
+					t.Errorf("ApplyPixels error: %v", err)
+					return
+				}
+				if step%5 == 0 {
+					if _, err := w.GetExistingChunksInRect(ctx, -1, -1, 2, 2); err != nil {
+						t.Errorf("GetExistingChunksInRect error: %v", err)
+						return
+					}
+				}
+				if step%10 == 0 {
+					if err := w.FlushDirty(ctx); err != nil {
+						t.Errorf("FlushDirty error: %v", err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

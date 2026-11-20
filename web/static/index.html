@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PixelParty — Infinite 64-bit Shared Canvas</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-title">PixelParty</span>
+      <span class="brand-sub">64-bit SQLite Canvas</span>
+    </div>
+
+    <div class="location-bar">
+      <button type="button" id="btn-location" class="pill-btn" command="show-modal" commandfor="jump-dialog" title="Jump to #bookmark or @x,y">
+        <span id="location-label">#origin</span>
+      </button>
+      <button type="button" id="btn-copy-link" class="ghost-btn" title="Copy shareable URL with current coordinates or bookmark">
+        Copy Link
+      </button>
+    </div>
+
+    <div class="header-actions">
+      <span id="presence-badge" class="status-pill" aria-live="polite">
+        <span class="dot" id="conn-dot"></span>
+        <span id="presence-text">Connecting...</span>
+      </span>
+      <button type="button" id="btn-username" class="ghost-btn" command="show-modal" commandfor="user-dialog">
+        <span id="username-label">Artist</span>
+      </button>
+      <button type="button" id="btn-export-open" class="primary-btn" command="show-modal" commandfor="export-dialog">
+        Export PNG
+      </button>
+      <button type="button" id="btn-help-open" class="icon-btn" command="show-modal" commandfor="help-dialog" aria-label="Keyboard shortcuts and help">
+        ?
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="tool-rail" aria-label="Drawing tools and palette">
+      <section class="panel-group">
+        <h2 class="panel-heading">Tools</h2>
+        <div class="tool-grid" role="group" aria-label="Canvas tools">
+          <button type="button" class="tool-btn is-active" data-tool="pencil" aria-pressed="true" title="Pencil (P)">Pencil</button>
+          <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false" title="Eraser (E)">Eraser</button>
+          <button type="button" class="tool-btn" data-tool="line" aria-pressed="false" title="Line (L) — hold Shift to snap 45°">Line</button>
+          <button type="button" class="tool-btn" data-tool="rect" aria-pressed="false" title="Square / Rect (R) — hold Shift for square">Square</button>
+          <button type="button" class="tool-btn" data-tool="circle" aria-pressed="false" title="Circle / Ellipse (C) — hold Shift for circle">Circle</button>
+          <button type="button" class="tool-btn" data-tool="eyedropper" aria-pressed="false" title="Eyedropper (I / Alt+Click)">Pick</button>
+          <button type="button" class="tool-btn" data-tool="pan" aria-pressed="false" title="Pan (H / Space+Drag / Right-Drag)">Pan</button>
+          <button type="button" class="tool-btn" data-tool="export-select" aria-pressed="false" title="Drag export box (X)">Select</button>
+        </div>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="opt-fill">
+          <label for="opt-fill">Fill shapes</label>
+        </div>
+      </section>
+
+      <section class="panel-group">
+        <h2 class="panel-heading">Brush Size</h2>
+        <div class="size-row" role="group" aria-label="Brush size">
+          <button type="button" class="size-btn is-active" data-size="1" aria-pressed="true">1</button>
+          <button type="button" class="size-btn" data-size="2" aria-pressed="false">2</button>
+          <button type="button" class="size-btn" data-size="4" aria-pressed="false">4</button>
+          <button type="button" class="size-btn" data-size="6" aria-pressed="false">6</button>
+        </div>
+      </section>
+
+      <section class="panel-group">
+        <h2 class="panel-heading">Color</h2>
+        <div class="color-controls">
+          <input type="color" id="color-picker" value="#1e293b" aria-label="Choose color">
+          <input type="text" id="color-hex" value="#1e293b" maxlength="7" aria-label="Hex color code" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <div id="palette-swatches" class="swatch-grid" role="group" aria-label="Color palette"></div>
+      </section>
+
+      <section class="panel-group">
+        <h2 class="panel-heading">View</h2>
+        <div class="zoom-row">
+          <button type="button" id="btn-zoom-out" class="ghost-btn" title="Zoom out (-)">−</button>
+          <span id="zoom-label" class="mono-readout">8×</span>
+          <button type="button" id="btn-zoom-in" class="ghost-btn" title="Zoom in (+)">+</button>
+        </div>
+        <div class="checkbox-row">
+          <input type="checkbox" id="opt-grid" checked>
+          <label for="opt-grid">Pixel grid (≥4×)</label>
+        </div>
+      </section>
+    </aside>
+
+    <section class="stage-column" aria-label="Pixel canvas viewport">
+      <div id="stage-frame" class="stage-frame">
+        <canvas id="pixel-canvas" width="800" height="600" aria-label="Interactive pixel canvas"></canvas>
+        <canvas id="overlay-canvas" width="800" height="600" aria-hidden="true"></canvas>
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+      </div>
+
+      <footer class="telemetry-bar">
+        <div class="telemetry-item">
+          <span class="telemetry-key">Cursor</span>
+          <span id="tel-cursor" class="mono-readout">0, 0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-key">Viewport</span>
+          <span id="tel-view" class="mono-readout">100×75</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-key">Chunk</span>
+          <span id="tel-chunk" class="mono-readout">0, 0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-key">Region</span>
+          <span id="tel-region" class="mono-readout">0, 0</span>
+        </div>
+      </footer>
+    </section>
+
+    <aside class="social-rail" aria-label="Regional chat and bookmarks">
+      <section class="chat-panel">
+        <div class="panel-header-row">
+          <h2 class="panel-heading">Regional Chat</h2>
+          <span id="chat-region-label" class="mono-badge">R(0, 0)</span>
+        </div>
+        <div id="chat-log" class="chat-log" role="log" aria-live="polite" aria-label="Regional chat messages"></div>
+        <form id="chat-form" class="chat-form">
+          <label for="chat-input" class="visually-hidden">Chat message</label>
+          <input type="text" id="chat-input" name="message" maxlength="300" placeholder="Say hi to nearby artists..." autocomplete="off" enterkeyhint="send" required>
+          <button type="submit" class="primary-btn">Send</button>
+        </form>
+      </section>
+
+      <section class="bookmarks-panel">
+        <div class="panel-header-row">
+          <h2 class="panel-heading">Bookmarks</h2>
+          <button type="button" class="link-btn" command="show-modal" commandfor="jump-dialog">Jump</button>
+        </div>
+        <div class="bookmark-pills" id="quick-bookmarks">
+          <a href="#" class="bm-chip" data-hash="">#origin</a>
+          <a href="#welcome" class="bm-chip" data-hash="#welcome">#welcome</a>
+          <a href="#pixelparty" class="bm-chip" data-hash="#pixelparty">#pixelparty</a>
+        </div>
+        <ul id="recent-bookmarks" class="bookmark-list" aria-label="Popular bookmarks"></ul>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Username Modal -->
+  <dialog id="user-dialog" closedby="any" aria-labelledby="user-dialog-title">
+    <div class="dialog-header">
+      <h2 id="user-dialog-title">Artist Name</h2>
+      <button type="button" class="icon-btn" commandfor="user-dialog" command="close" aria-label="Close">×</button>
+    </div>
+    <form id="user-form" class="dialog-form">
+      <div class="field">
+        <label for="input-username">Display name (1–24 characters)</label>
+        <input type="text" id="input-username" name="username" maxlength="24" required autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" autofocus>
+        <span class="hint">Used for regional chat and live cursor labels.</span>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="ghost-btn" commandfor="user-dialog" command="close">Cancel</button>
+        <button type="submit" class="primary-btn">Save Name</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Jump / Bookmark Modal -->
+  <dialog id="jump-dialog" closedby="any" aria-labelledby="jump-dialog-title">
+    <div class="dialog-header">
+      <h2 id="jump-dialog-title">Jump to Hashtag or 64-bit Coordinates</h2>
+      <button type="button" class="icon-btn" commandfor="jump-dialog" command="close" aria-label="Close">×</button>
+    </div>
+    <form id="jump-form" class="dialog-form" novalidate>
+      <div class="field">
+        <label for="input-hashtag">Hashtag bookmark</label>
+        <input type="text" id="input-hashtag" name="tag" maxlength="65" placeholder="#cats" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" autofocus aria-describedby="hashtag-preview">
+        <span id="hashtag-preview" class="hint mono-readout">Type a hashtag to preview its hashed 64-bit (X, Y) coordinates.</span>
+      </div>
+
+      <div class="divider-label">or enter exact 64-bit integer coordinates</div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="input-jump-x">X coordinate</label>
+          <input type="text" id="input-jump-x" name="x" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="0">
+        </div>
+        <div class="field">
+          <label for="input-jump-y">Y coordinate</label>
+          <input type="text" id="input-jump-y" name="y" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="0">
+        </div>
+      </div>
+
+      <p id="jump-error" class="form-error" aria-live="polite" hidden></p>
+
+      <div class="dialog-actions">
+        <button type="button" class="ghost-btn" id="btn-jump-origin">Go to (0, 0)</button>
+        <button type="button" class="ghost-btn" commandfor="jump-dialog" command="close">Cancel</button>
+        <button type="submit" class="primary-btn">Teleport</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Export PNG Modal -->
+  <dialog id="export-dialog" closedby="any" aria-labelledby="export-dialog-title">
+    <div class="dialog-header">
+      <h2 id="export-dialog-title">Export Area as PNG (Max 1920×1080)</h2>
+      <button type="button" class="icon-btn" commandfor="export-dialog" command="close" aria-label="Close">×</button>
+    </div>
+    <form id="export-form" class="dialog-form" novalidate>
+      <div class="preset-row">
+        <button type="button" class="ghost-btn" id="btn-exp-viewport">Current Viewport</button>
+        <button type="button" class="ghost-btn" id="btn-exp-720">1280×720</button>
+        <button type="button" class="ghost-btn" id="btn-exp-1080">1920×1080</button>
+        <button type="button" class="ghost-btn" id="btn-exp-select">Select on Canvas</button>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="input-exp-x">Top-left X (64-bit)</label>
+          <input type="text" id="input-exp-x" name="x" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus>
+        </div>
+        <div class="field">
+          <label for="input-exp-y">Top-left Y (64-bit)</label>
+          <input type="text" id="input-exp-y" name="y" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="input-exp-w">Width (1–1920)</label>
+          <input type="text" id="input-exp-w" name="w" inputmode="numeric" pattern="^\d{1,4}$" required>
+        </div>
+        <div class="field">
+          <label for="input-exp-h">Height (1–1080)</label>
+          <input type="text" id="input-exp-h" name="h" inputmode="numeric" pattern="^\d{1,4}$" required>
+        </div>
+      </div>
+
+      <p id="export-error" class="form-error" aria-live="polite" hidden></p>
+
+      <div class="export-preview-box">
+        <img id="export-preview-img" alt="Export region preview" hidden>
+        <span id="export-preview-placeholder" class="hint">Click Preview to inspect stitched chunks before downloading.</span>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" class="ghost-btn" id="btn-exp-preview">Preview</button>
+        <button type="button" class="ghost-btn" commandfor="export-dialog" command="close">Close</button>
+        <button type="submit" class="primary-btn">Download PNG</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Help Modal -->
+  <dialog id="help-dialog" closedby="any" aria-labelledby="help-dialog-title">
+    <div class="dialog-header">
+      <h2 id="help-dialog-title">Controls &amp; Tips</h2>
+      <button type="button" class="icon-btn" commandfor="help-dialog" command="close" aria-label="Close">×</button>
+    </div>
+    <div class="help-body">
+      <ul class="help-list">
+        <li><strong>Draw:</strong> Left-click or drag with Pencil, Eraser, Line, Square, or Circle.</li>
+        <li><strong>Constrain Shapes:</strong> Hold <kbd>Shift</kbd> while dragging Line (45° snap), Square, or Circle.</li>
+        <li><strong>Pan:</strong> Hold <kbd>Space</kbd> + drag, Middle-click drag, Right-click drag, Pan tool (<kbd>H</kbd>), or Arrow keys.</li>
+        <li><strong>Zoom:</strong> Mouse wheel or <kbd>+</kbd> / <kbd>-</kbd> (viewport capped at 800×600 pixels).</li>
+        <li><strong>Eyedropper:</strong> Press <kbd>I</kbd> or hold <kbd>Alt</kbd> + click any pixel.</li>
+        <li><strong>Hashtag Bookmarks:</strong> Visit <code>/#anyword</code> in the URL bar to hash deterministically into 64-bit world space.</li>
+        <li><strong>Regional Chat:</strong> Chat is scoped to your local 2048×2048 region (plus neighboring 3×3 cells). Click any message coordinate to jump there.</li>
+      </ul>
+      <div class="dialog-actions">
+        <button type="button" class="primary-btn" commandfor="help-dialog" command="close" autofocus>Got it</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

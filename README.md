@@ -1,0 +1,50 @@
+# PixelParty
+
+A real-time, massive **signed 64-bit** (`int64` × `int64`) shared pixel canvas built in **Go** with an embedded **SQLite** backend and zero-dependency vanilla ES modules.
+
+## Features
+
+- **64-bit Coordinate Space**: Full signed 64-bit world coordinates (`[math.MinInt64 + 2²⁰, math.MaxInt64 - 2²⁰]`) handled natively in Go (`int64`) and browser JavaScript (`BigInt` + decimal JSON strings — never IEEE-754 `Number`).
+- **Hybrid Chunked SQLite Persistence**: World canvas is partitioned into `256×256` chunks stored in SQLite (`WAL` mode with `wal_autocheckpoint=200`). Lightly-touched chunks (`1–200` pixels) store as compact `"PPS1"` sparse blobs (`6 + 5B/px`), denser chunks store as adaptive `1/2/4/8`-bit paletted or `24`-bit RGB PNGs (`BestCompression`), and erased blank chunks are deleted automatically. Backed in RAM by a sparse-aware `2048`-chunk LRU cache with lock-free encoding and idle-debounced write-behind flushing.
+- **Bulk Chunk Loads & Exports**: Viewport pans stream only non-empty chunks (`OP_CHUNK_SPARSE` for light chunks, `OP_CHUNK_PNG` for dense chunks). Any area up to **`1920×1080`** can be previewed and exported as a stitched PNG via `/api/export`.
+- **Viewport Cap**: Client drawing viewport is capped at **`800×600`** world pixels (`1×`, `2×`, `4×`, `8×`, `16×` zoom).
+- **Drawing Tools**: Pencil, Eraser (sizes `1`, `2`, `4`, `6`), Line, Square/Rectangle, Circle/Ellipse (outline or filled, with `Shift` constraint snapping), Eyedropper (`I` or `Alt+Click`), Pan (`H`, `Space+Drag`, middle/right-drag, arrow keys), and Export marquee select (`X`).
+- **Deterministic Hashtag Bookmarks**: URL hashes like `/#cats` or `/#pixelparty` hash via SHA-256 into deterministic 64-bit `(x, y)` coordinates, or jump directly with `/#@x,y`.
+- **Regional Chat**: Chat messages scope to `2048×2048` regional cells and route across the surrounding `3×3` neighborhood so nearby artists across region seams stay connected.
+- **Zero-Auth Prototyping Identity**: Typed artist display name saved in `localStorage`.
+
+## Wire Protocol (Why Custom Binary over Msgpack)
+
+Instead of Msgpack, CBOR, or JSON, PixelParty uses a tiny Big-Endian binary framing protocol over WebSockets (`internal/protocol` ↔ `web/static/protocol.js`):
+
+- **Native 64-bit `int64` / `BigInt`**: `DataView.getBigInt64` / `setBigInt64` reads and writes exact 64-bit coordinates natively in the browser with zero third-party serialization libraries.
+- **Compact Polyline Strokes (`OpStroke` / `0x07`)**: Freehand brush strokes send only pointer polyline vertices (`4 bytes/vertex` relative to a 64-bit anchor + brush size + RGB), rasterized deterministically on server and peers (`OpPixelBatch` remains supported for arbitrary multi-color batches).
+- **26-Byte Deterministic Shapes (`OpShape` / `0x04`)**: Line, Square/Rect, and Circle/Ellipse primitives transmit `(x0, y0)`, `int16` relative `(dx, dy)`, tool, brush size, and RGB (`26` bytes total), rasterizing identically on server and clients via integer Bresenham/Zingl algorithms.
+- **8-Byte Viewport-Relative Cursors (`OpCursor` / `0x06`)**: Live cursor pings send viewport-relative `int16` offsets (`8` bytes total) rather than full 64-bit coordinates.
+- **Fast Bulk Chunks**: Lightly-touched chunks stream via `OpChunkSparse` (`5 bytes/pixel`, zero PNG decode), while dense chunks stream via `OpChunkPNG` (`1/2/4/8`-bit paletted or RGB PNG decoded off-thread via `createImageBitmap`).
+
+## SQLite Schema
+
+- `chunks (cx INTEGER, cy INTEGER, version INTEGER, updated_at INTEGER, png BLOB, PRIMARY KEY (cx, cy)) WITHOUT ROWID`
+- `chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, rx INTEGER, ry INTEGER, x INTEGER, y INTEGER, username TEXT, message TEXT, created_at INTEGER)` indexed on `(rx, ry, id DESC)`
+- `bookmarks (tag TEXT PRIMARY KEY, x INTEGER, y INTEGER, visits INTEGER, last_visited INTEGER) WITHOUT ROWID`
+
+## Quick Start
+
+```powershell
+# Run tests and vet
+.\build.ps1 test
+
+# Build binary into build/bin/pixelparty.exe
+.\build.ps1 build
+
+# Start server (default http://localhost:8080)
+.\build.ps1 run
+```
+
+Flags:
+
+- `-addr :8080` — HTTP listen address
+- `-db pixelparty.db` — SQLite file path
+- `-web-dir ""` — Optional directory to override embedded static assets during development
+- `-max-chunks 2048` — Maximum chunks kept in the RAM LRU cache
