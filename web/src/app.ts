@@ -28,14 +28,30 @@ import {
   OP,
   encodeHello,
   encodeViewport,
-  encodeStroke,
+  encodePixelBatch,
   encodeShape,
+  encodeStroke,
   encodeChatSend,
   encodeCursor,
   decodeMessage,
   type ChatEntry,
+  type PixelDelta,
   type StrokeDelta,
 } from './protocol.ts';
+import {
+  MAX_CLIPBOARD_DIM,
+  normalizeSelection,
+  computeEditBounds,
+  rectWithinBounds,
+  stampTopLeft,
+  flipHorizontal,
+  flipVertical,
+  rotateClockwise90,
+  buildPreviewRGBA,
+  buildStampBatches,
+  type SelectionRect,
+  type ClipboardBuffer,
+} from './clipboard.ts';
 
 const PALETTE = [
   '#000000', '#1e293b', '#475569', '#94a3b8', '#cbd5e1', '#ffffff', '#ef4444', '#f97316',
@@ -47,8 +63,8 @@ const PALETTE = [
 const ZOOM_LEVELS = [1, 2, 4, 8, 16] as const;
 const MAX_LOCAL_CHUNKS = 128;
 
-type ToolName = 'pencil' | 'eraser' | 'line' | 'rect' | 'circle' | 'eyedropper' | 'pan' | 'export-select';
-type DragMode = '' | 'draw' | 'shape' | 'pan' | 'export';
+type ToolName = 'pencil' | 'eraser' | 'line' | 'rect' | 'circle' | 'eyedropper' | 'pan' | 'select' | 'paste';
+type DragMode = '' | 'draw' | 'shape' | 'pan' | 'select' | 'paste-position';
 
 interface RGB {
   r: number;
@@ -64,12 +80,15 @@ interface AppState {
   camY: bigint;
   syncedCamX: bigint;
   syncedCamY: bigint;
+  syncedViewW: number;
+  syncedViewH: number;
   zoomIdx: number;
   stageW: number;
   stageH: number;
   viewW: number;
   viewH: number;
   tool: ToolName;
+  previousTool: Exclude<ToolName, 'paste'>;
   brushSize: number;
   rgb: RGB;
   activeTag: string;
@@ -91,6 +110,10 @@ interface AppState {
   panOriginCamX: bigint;
   panOriginCamY: bigint;
   activePointerId: number | null;
+  selection: SelectionRect | null;
+  exportAfterSelect: boolean;
+  transparentWhite: boolean;
+  hadSelectionBeforeDrag: boolean;
 }
 
 interface ChunkCacheEntry {
@@ -147,6 +170,19 @@ const overlayCanvas = byId<HTMLCanvasElement>('overlay-canvas');
 const pixelCtx = mustContext2D(pixelCanvas, { alpha: false });
 const overlayCtx = mustContext2D(overlayCanvas);
 const toastEl = byId<HTMLDivElement>('toast');
+const a11yStatus = byId<HTMLParagraphElement>('a11y-status');
+
+const clipboardToolbar = byId<HTMLDivElement>('clipboard-toolbar');
+const btnSelCopy = byId<HTMLButtonElement>('btn-sel-copy');
+const btnSelCut = byId<HTMLButtonElement>('btn-sel-cut');
+const btnSelExport = byId<HTMLButtonElement>('btn-sel-export');
+const btnSelClear = byId<HTMLButtonElement>('btn-sel-clear');
+const btnSelPaste = byId<HTMLButtonElement>('btn-sel-paste');
+const btnStampFlipH = byId<HTMLButtonElement>('btn-stamp-fliph');
+const btnStampFlipV = byId<HTMLButtonElement>('btn-stamp-flipv');
+const btnStampRot = byId<HTMLButtonElement>('btn-stamp-rot');
+const btnStampTrans = byId<HTMLButtonElement>('btn-stamp-trans');
+const clipboardStatus = byId<HTMLSpanElement>('clipboard-status');
 
 const locationLabel = byId<HTMLSpanElement>('location-label');
 const connDot = byId<HTMLSpanElement>('conn-dot');
@@ -201,12 +237,15 @@ const state: AppState = {
   camY: -37n,
   syncedCamX: -50n,
   syncedCamY: -37n,
+  syncedViewW: 100,
+  syncedViewH: 75,
   zoomIdx: 3, // 8x
   stageW: MAX_VIEWPORT_W,
   stageH: MAX_VIEWPORT_H,
   viewW: 100,
   viewH: 75,
   tool: 'pencil',
+  previousTool: 'pencil',
   brushSize: 1,
   rgb: { r: 30, g: 41, b: 59 },
   activeTag: '',
@@ -228,11 +267,17 @@ const state: AppState = {
   panOriginCamX: 0n,
   panOriginCamY: 0n,
   activePointerId: null,
+  selection: null,
+  exportAfterSelect: false,
+  transparentWhite: true,
+  hadSelectionBeforeDrag: false,
 };
 
 const chunkCache = new Map<string, ChunkCacheEntry>();
 let pendingStroke: PendingStroke | null = null;
 const remoteCursors = new Map<number, RemoteCursor>();
+let clipboard: ClipboardBuffer | null = null;
+let clipboardPreviewCanvas: HTMLCanvasElement | null = null;
 
 let ws: WebSocket | null = null;
 let hasConnectedOnce = false;
@@ -255,10 +300,54 @@ const tmpPixelImg = tmpPixelCtx.createImageData(1, 1);
 function showToast(msg: string): void {
   toastEl.textContent = msg;
   toastEl.hidden = false;
+  a11yStatus.textContent = msg;
   if (toastTimer !== null) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastEl.hidden = true;
   }, 2400);
+}
+
+function initToolbarRovingFallback(bar: HTMLElement): void {
+  if ('focusGroup' in HTMLElement.prototype) return;
+  const items = Array.from(bar.querySelectorAll<HTMLButtonElement>('button'));
+  if (items.length === 0) return;
+
+  items.forEach((b, i) => {
+    b.tabIndex = i === 0 ? 0 : -1;
+  });
+
+  bar.addEventListener('focusin', (e) => {
+    if (!(e.target instanceof HTMLButtonElement)) return;
+    if (!items.includes(e.target)) return;
+    for (const b of items) {
+      b.tabIndex = b === e.target ? 0 : -1;
+    }
+  });
+
+  bar.addEventListener('keydown', (e) => {
+    if (!(e.target instanceof HTMLButtonElement)) return;
+    const idx = items.indexOf(e.target);
+    if (idx < 0) return;
+
+    const vertical = bar.getAttribute('aria-orientation') === 'vertical';
+    const rtl = getComputedStyle(bar).direction === 'rtl';
+    let nextIdx = -1;
+    if (vertical) {
+      if (e.key === 'ArrowDown') nextIdx = (idx + 1) % items.length;
+      else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + items.length) % items.length;
+    } else {
+      const fwd = rtl ? -1 : 1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + fwd + items.length) % items.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - fwd + items.length) % items.length;
+    }
+    if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = items.length - 1;
+
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      items[nextIdx].focus();
+    }
+  });
 }
 
 // --- Progressive enhancement fallbacks per modern-web-guidance ---
@@ -346,7 +435,13 @@ function buildPalette(): void {
     btn.setAttribute('aria-label', `Color ${hex}`);
     btn.addEventListener('click', () => {
       setColor(hex);
-      if (state.tool === 'eraser' || state.tool === 'eyedropper' || state.tool === 'pan') {
+      if (
+        state.tool === 'eraser' ||
+        state.tool === 'eyedropper' ||
+        state.tool === 'pan' ||
+        state.tool === 'select' ||
+        state.tool === 'paste'
+      ) {
         selectTool('pencil');
       }
     });
@@ -464,6 +559,125 @@ function readPixelFromChunk(wx: bigint, wy: bigint): RGB {
   return { r: data[0], g: data[1], b: data[2] };
 }
 
+function applyPixelBatchLocal(baseX: bigint, baseY: bigint, pixels: readonly PixelDelta[]): void {
+  if (pixels.length === 0) return;
+  if (pixels.length <= 64) {
+    for (const p of pixels) {
+      setPixelInChunk(baseX + BigInt(p.dx), baseY + BigInt(p.dy), p.r, p.g, p.b);
+    }
+    return;
+  }
+
+  const byChunk = new Map<
+    string,
+    { cx: bigint; cy: bigint; items: { lx: number; ly: number; r: number; g: number; b: number }[] }
+  >();
+  for (const p of pixels) {
+    const wx = baseX + BigInt(p.dx);
+    const wy = baseY + BigInt(p.dy);
+    const cx = chunkOf(wx);
+    const cy = chunkOf(wy);
+    const key = chunkKey(cx, cy);
+    let bucket = byChunk.get(key);
+    if (!bucket) {
+      bucket = { cx, cy, items: [] };
+      byChunk.set(key, bucket);
+    }
+    bucket.items.push({ lx: localOf(wx), ly: localOf(wy), r: p.r, g: p.g, b: p.b });
+  }
+
+  for (const bucket of byChunk.values()) {
+    const entry = getOrCreateChunk(bucket.cx, bucket.cy);
+    const imgData = entry.ctx.getImageData(0, 0, CHUNK_SIZE, CHUNK_SIZE);
+    const data = imgData.data;
+    for (const it of bucket.items) {
+      const off = (it.ly * CHUNK_SIZE + it.lx) * 4;
+      data[off] = it.r;
+      data[off + 1] = it.g;
+      data[off + 2] = it.b;
+      data[off + 3] = 255;
+    }
+    entry.ctx.putImageData(imgData, 0, 0);
+  }
+}
+
+function fillWorldRectLocal(sel: SelectionRect, fillStyle: string): void {
+  const endX = sel.x + BigInt(sel.w - 1);
+  const endY = sel.y + BigInt(sel.h - 1);
+  const minCX = chunkOf(sel.x);
+  const maxCX = chunkOf(endX);
+  const minCY = chunkOf(sel.y);
+  const maxCY = chunkOf(endY);
+
+  for (let cy = minCY; cy <= maxCY; cy++) {
+    const cyOrigin = chunkOrigin(cy);
+    const cyEnd = cyOrigin + BigInt(CHUNK_SIZE - 1);
+    const iy0 = cyOrigin > sel.y ? cyOrigin : sel.y;
+    const iy1 = cyEnd < endY ? cyEnd : endY;
+    const ih = Number(iy1 - iy0 + 1n);
+    if (ih <= 0) continue;
+
+    for (let cx = minCX; cx <= maxCX; cx++) {
+      const entry = chunkCache.get(chunkKey(cx, cy));
+      if (!entry && fillStyle === '#ffffff') continue;
+      const target = entry ?? getOrCreateChunk(cx, cy);
+      const cxOrigin = chunkOrigin(cx);
+      const cxEnd = cxOrigin + BigInt(CHUNK_SIZE - 1);
+      const ix0 = cxOrigin > sel.x ? cxOrigin : sel.x;
+      const ix1 = cxEnd < endX ? cxEnd : endX;
+      const iw = Number(ix1 - ix0 + 1n);
+      if (iw <= 0) continue;
+
+      target.ctx.fillStyle = fillStyle;
+      target.ctx.fillRect(Number(ix0 - cxOrigin), Number(iy0 - cyOrigin), iw, ih);
+    }
+  }
+}
+
+function captureSelectionPixels(sel: SelectionRect): ClipboardBuffer {
+  const rgba = new Uint8ClampedArray(sel.w * sel.h * 4);
+  rgba.fill(255);
+
+  const selEndX = sel.x + BigInt(sel.w - 1);
+  const selEndY = sel.y + BigInt(sel.h - 1);
+  const minCX = chunkOf(sel.x);
+  const maxCX = chunkOf(selEndX);
+  const minCY = chunkOf(sel.y);
+  const maxCY = chunkOf(selEndY);
+
+  for (let cy = minCY; cy <= maxCY; cy++) {
+    const cyOrigin = chunkOrigin(cy);
+    const cyEnd = cyOrigin + BigInt(CHUNK_SIZE - 1);
+    const iy0 = cyOrigin > sel.y ? cyOrigin : sel.y;
+    const iy1 = cyEnd < selEndY ? cyEnd : selEndY;
+    const ih = Number(iy1 - iy0 + 1n);
+    if (ih <= 0) continue;
+
+    for (let cx = minCX; cx <= maxCX; cx++) {
+      const entry = chunkCache.get(chunkKey(cx, cy));
+      if (!entry) continue;
+
+      const cxOrigin = chunkOrigin(cx);
+      const cxEnd = cxOrigin + BigInt(CHUNK_SIZE - 1);
+      const ix0 = cxOrigin > sel.x ? cxOrigin : sel.x;
+      const ix1 = cxEnd < selEndX ? cxEnd : selEndX;
+      const iw = Number(ix1 - ix0 + 1n);
+      if (iw <= 0) continue;
+
+      const src = entry.ctx.getImageData(Number(ix0 - cxOrigin), Number(iy0 - cyOrigin), iw, ih).data;
+      const dstX = Number(ix0 - sel.x);
+      const dstY = Number(iy0 - sel.y);
+      for (let row = 0; row < ih; row++) {
+        const srcStart = row * iw * 4;
+        const dstStart = ((dstY + row) * sel.w + dstX) * 4;
+        rgba.set(src.subarray(srcStart, srcStart + iw * 4), dstStart);
+      }
+    }
+  }
+
+  return { w: sel.w, h: sel.h, rgba };
+}
+
 // --- Rendering ---
 function scheduleRender(): void {
   if (renderScheduled) return;
@@ -527,6 +741,51 @@ function worldToScreenRect(wx: bigint, wy: bigint): { x: number; y: number; size
   };
 }
 
+function drawMarqueeBox(
+  minX: bigint,
+  minY: bigint,
+  wPx: number,
+  hPx: number,
+  strokeColor: string,
+  fillColor: string,
+  label: string
+): void {
+  const z = currentZoom();
+  const sx = Number(minX - state.camX) * z;
+  const sy = Number(minY - state.camY) * z;
+  const sw = wPx * z;
+  const sh = hPx * z;
+  const w = overlayCanvas.width;
+  const h = overlayCanvas.height;
+  if (sx + sw < -4 || sy + sh < -4 || sx > w + 4 || sy > h + 4) return;
+
+  overlayCtx.save();
+  if (fillColor) {
+    overlayCtx.fillStyle = fillColor;
+    overlayCtx.fillRect(sx, sy, sw, sh);
+  }
+  overlayCtx.lineWidth = 2;
+  overlayCtx.setLineDash([5, 5]);
+  overlayCtx.strokeStyle = '#0f172a';
+  overlayCtx.lineDashOffset = 0;
+  overlayCtx.strokeRect(sx + 1, sy + 1, Math.max(1, sw - 2), Math.max(1, sh - 2));
+  overlayCtx.strokeStyle = strokeColor;
+  overlayCtx.lineDashOffset = 5;
+  overlayCtx.strokeRect(sx + 1, sy + 1, Math.max(1, sw - 2), Math.max(1, sh - 2));
+
+  if (label) {
+    overlayCtx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const labelW = overlayCtx.measureText(label).width + 10;
+    const lx = Math.max(2, Math.min(w - labelW - 2, sx));
+    const ly = sy >= 20 ? sy - 18 : Math.min(h - 18, sy + 2);
+    overlayCtx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    overlayCtx.fillRect(lx, ly, labelW, 16);
+    overlayCtx.fillStyle = '#f8fafc';
+    overlayCtx.fillText(label, lx + 5, ly + 12);
+  }
+  overlayCtx.restore();
+}
+
 function renderOverlay(): void {
   const w = overlayCanvas.width;
   const h = overlayCanvas.height;
@@ -550,27 +809,48 @@ function renderOverlay(): void {
         // Ignore oversized ghost preview
       }
     }
-  } else if (state.dragging && state.dragMode === 'export') {
-    const minX = state.dragStartWX < state.dragEndWX ? state.dragStartWX : state.dragEndWX;
-    const maxX = state.dragStartWX < state.dragEndWX ? state.dragEndWX : state.dragStartWX;
-    const minY = state.dragStartWY < state.dragEndWY ? state.dragStartWY : state.dragEndWY;
-    const maxY = state.dragStartWY < state.dragEndWY ? state.dragEndWY : state.dragStartWY;
-    const sx = Number(minX - state.camX) * z;
-    const sy = Number(minY - state.camY) * z;
-    const sw = Number(maxX - minX + 1n) * z;
-    const sh = Number(maxY - minY + 1n) * z;
-    overlayCtx.fillStyle = 'rgba(56, 189, 248, 0.16)';
-    overlayCtx.fillRect(sx, sy, sw, sh);
-    overlayCtx.strokeStyle = '#38bdf8';
-    overlayCtx.lineWidth = 2;
-    overlayCtx.strokeRect(sx + 1, sy + 1, Math.max(1, sw - 2), Math.max(1, sh - 2));
-  } else if (!state.dragging && (state.tool === 'pencil' || state.tool === 'eraser')) {
-    const pts = brushDisk(state.hoverWX, state.hoverWY, state.brushSize);
-    overlayCtx.strokeStyle = state.tool === 'eraser' ? 'rgba(239,68,68,0.85)' : 'rgba(56,189,248,0.85)';
-    overlayCtx.lineWidth = 1;
-    for (const [px, py] of pts) {
-      const r = worldToScreenRect(px, py);
-      overlayCtx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(1, z - 1), Math.max(1, z - 1));
+  } else if (state.dragging && state.dragMode === 'select') {
+    const [ex, ey] = getConstrainedEnd();
+    const sel = normalizeSelection(state.dragStartWX, state.dragStartWY, ex, ey);
+    drawMarqueeBox(sel.x, sel.y, sel.w, sel.h, '#38bdf8', 'rgba(56, 189, 248, 0.16)', `${sel.w}×${sel.h}`);
+  } else if (state.tool === 'paste' && clipboard !== null && clipboardPreviewCanvas !== null && state.dragMode !== 'pan') {
+    const [ox, oy] = stampTopLeft(state.hoverWX, state.hoverWY, clipboard.w, clipboard.h);
+    const sx = Number(ox - state.camX) * z;
+    const sy = Number(oy - state.camY) * z;
+    const sw = clipboard.w * z;
+    const sh = clipboard.h * z;
+
+    overlayCtx.save();
+    overlayCtx.imageSmoothingEnabled = false;
+    overlayCtx.globalAlpha = 0.72;
+    overlayCtx.drawImage(clipboardPreviewCanvas, sx, sy, sw, sh);
+    overlayCtx.restore();
+
+    const hint =
+      state.dragMode === 'paste-position'
+        ? `Release to stamp ${clipboard.w}×${clipboard.h}`
+        : `Stamp ${clipboard.w}×${clipboard.h}`;
+    drawMarqueeBox(ox, oy, clipboard.w, clipboard.h, '#22c55e', 'rgba(34, 197, 94, 0.08)', hint);
+  } else {
+    if (state.selection !== null) {
+      drawMarqueeBox(
+        state.selection.x,
+        state.selection.y,
+        state.selection.w,
+        state.selection.h,
+        '#38bdf8',
+        'rgba(56, 189, 248, 0.12)',
+        `${state.selection.w}×${state.selection.h}`
+      );
+    }
+    if (!state.dragging && (state.tool === 'pencil' || state.tool === 'eraser')) {
+      const pts = brushDisk(state.hoverWX, state.hoverWY, state.brushSize);
+      overlayCtx.strokeStyle = state.tool === 'eraser' ? 'rgba(239,68,68,0.85)' : 'rgba(56,189,248,0.85)';
+      overlayCtx.lineWidth = 1;
+      for (const [px, py] of pts) {
+        const r = worldToScreenRect(px, py);
+        overlayCtx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(1, z - 1), Math.max(1, z - 1));
+      }
     }
   }
 
@@ -742,9 +1022,7 @@ function connectWS(): void {
 
       case OP.PIXEL_BATCH_BROADCAST:
         if ('pixels' in msg && 'baseX' in msg) {
-          for (const p of msg.pixels) {
-            setPixelInChunk(msg.baseX + BigInt(p.dx), msg.baseY + BigInt(p.dy), p.r, p.g, p.b);
-          }
+          applyPixelBatchLocal(msg.baseX, msg.baseY, msg.pixels);
           scheduleRender();
         }
         break;
@@ -835,6 +1113,8 @@ function sendViewportNow(): void {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   state.syncedCamX = state.camX;
   state.syncedCamY = state.camY;
+  state.syncedViewW = state.viewW;
+  state.syncedViewH = state.viewH;
   ws.send(encodeViewport(state.camX, state.camY, state.viewW, state.viewH));
 }
 
@@ -952,7 +1232,7 @@ function getConstrainedEnd(): PointTuple {
   if (state.tool === 'line') {
     return constrainLine45(state.dragStartWX, state.dragStartWY, state.dragEndWX, state.dragEndWY);
   }
-  if (state.tool === 'rect' || state.tool === 'circle') {
+  if (state.tool === 'rect' || state.tool === 'circle' || state.tool === 'select') {
     return constrainSquare(state.dragStartWX, state.dragStartWY, state.dragEndWX, state.dragEndWY);
   }
   return [state.dragEndWX, state.dragEndWY];
@@ -1015,6 +1295,19 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
     return;
   }
 
+  if (state.tool === 'paste') {
+    if (e.pointerType === 'touch') {
+      state.activePointerId = e.pointerId;
+      pixelCanvas.setPointerCapture(e.pointerId);
+      state.dragging = true;
+      state.dragMode = 'paste-position';
+      scheduleRender();
+    } else {
+      stampClipboardAt(wx, wy);
+    }
+    return;
+  }
+
   state.activePointerId = e.pointerId;
   pixelCanvas.setPointerCapture(e.pointerId);
   state.dragging = true;
@@ -1029,8 +1322,9 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
     state.dragMode = 'draw';
     const col: RGB = state.tool === 'eraser' ? { r: 255, g: 255, b: 255 } : state.rgb;
     beginBrushStroke(wx, wy, col);
-  } else if (state.tool === 'export-select') {
-    state.dragMode = 'export';
+  } else if (state.tool === 'select') {
+    state.dragMode = 'select';
+    state.hadSelectionBeforeDrag = state.selection !== null;
     scheduleRender();
   } else if (activeShapeToolId() !== 0) {
     state.dragMode = 'shape';
@@ -1046,9 +1340,14 @@ pixelCanvas.addEventListener('pointermove', (e) => {
   sendCursorPosition(wx, wy);
 
   if (!state.dragging || e.pointerId !== state.activePointerId) {
-    if (state.tool === 'pencil' || state.tool === 'eraser') {
+    if (state.tool === 'pencil' || state.tool === 'eraser' || state.tool === 'paste') {
       scheduleRender();
     }
+    return;
+  }
+
+  if (state.dragMode === 'paste-position') {
+    scheduleRender();
     return;
   }
 
@@ -1080,7 +1379,7 @@ pixelCanvas.addEventListener('pointermove', (e) => {
   scheduleRender();
 });
 
-function finishPointerDrag(e: PointerEvent): void {
+function finishPointerDrag(e: PointerEvent, cancelled = false): void {
   if (!state.dragging || e.pointerId !== state.activePointerId) return;
   try {
     pixelCanvas.releasePointerCapture(e.pointerId);
@@ -1102,10 +1401,18 @@ function finishPointerDrag(e: PointerEvent): void {
     return;
   }
 
+  if (mode === 'paste-position') {
+    if (!cancelled) {
+      stampClipboardAt(state.hoverWX, state.hoverWY);
+    }
+    scheduleRender();
+    return;
+  }
+
   if (mode === 'shape') {
     const toolId = activeShapeToolId();
     const [ex, ey] = getConstrainedEnd();
-    if (toolId !== 0) {
+    if (toolId !== 0 && !cancelled) {
       try {
         const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
         for (const [px, py] of pts) {
@@ -1124,21 +1431,37 @@ function finishPointerDrag(e: PointerEvent): void {
     return;
   }
 
-  if (mode === 'export') {
-    const minX = state.dragStartWX < state.dragEndWX ? state.dragStartWX : state.dragEndWX;
-    const maxX = state.dragStartWX < state.dragEndWX ? state.dragEndWX : state.dragStartWX;
-    const minY = state.dragStartWY < state.dragEndWY ? state.dragStartWY : state.dragEndWY;
-    const maxY = state.dragStartWY < state.dragEndWY ? state.dragEndWY : state.dragStartWY;
-    const w = Math.min(MAX_EXPORT_W, Number(maxX - minX + 1n));
-    const h = Math.min(MAX_EXPORT_H, Number(maxY - minY + 1n));
-    openExportWithBounds(minX, minY, w, h);
-    selectTool('pencil');
+  if (mode === 'select') {
+    if (cancelled) {
+      scheduleRender();
+      return;
+    }
+    const [ex, ey] = getConstrainedEnd();
+    const sel = normalizeSelection(state.dragStartWX, state.dragStartWY, ex, ey);
+    if (state.exportAfterSelect) {
+      state.exportAfterSelect = false;
+      state.selection = sel;
+      updateClipboardUI();
+      openExportWithBounds(sel.x, sel.y, Math.min(MAX_EXPORT_W, sel.w), Math.min(MAX_EXPORT_H, sel.h));
+      selectTool('pencil');
+      scheduleRender();
+      return;
+    }
+    if (sel.w === 1 && sel.h === 1 && state.hadSelectionBeforeDrag) {
+      state.selection = null;
+      updateClipboardUI();
+      showToast('Selection cleared');
+    } else {
+      state.selection = sel;
+      updateClipboardUI();
+      showToast(`Selected ${sel.w}×${sel.h} — click Copy, Cut, or Export`);
+    }
     scheduleRender();
   }
 }
 
-pixelCanvas.addEventListener('pointerup', finishPointerDrag);
-pixelCanvas.addEventListener('pointercancel', finishPointerDrag);
+pixelCanvas.addEventListener('pointerup', (e) => finishPointerDrag(e, false));
+pixelCanvas.addEventListener('pointercancel', (e) => finishPointerDrag(e, true));
 
 pixelCanvas.addEventListener(
   'wheel',
@@ -1171,17 +1494,266 @@ pixelCanvas.addEventListener(
   { passive: false }
 );
 
-// --- Tool & Brush UI ---
+// --- Tool, Selection & Stamp Clipboard UI ---
+function rebuildClipboardPreview(): void {
+  if (!clipboard) {
+    clipboardPreviewCanvas = null;
+    return;
+  }
+  const c = clipboardPreviewCanvas ?? document.createElement('canvas');
+  c.width = clipboard.w;
+  c.height = clipboard.h;
+  const ctx = mustContext2D(c);
+  const masked = buildPreviewRGBA(clipboard, state.transparentWhite);
+  const imgData = ctx.createImageData(clipboard.w, clipboard.h);
+  imgData.data.set(masked);
+  ctx.putImageData(imgData, 0, 0);
+  clipboardPreviewCanvas = c;
+}
+
+function setToolbarDisabled(btn: HTMLButtonElement, disabled: boolean): void {
+  btn.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+}
+
+function updateClipboardUI(): void {
+  const hasSel = state.selection !== null;
+  const hasClip = clipboard !== null;
+  const inPaste = state.tool === 'paste' && hasClip;
+
+  setToolbarDisabled(btnSelCopy, !hasSel);
+  setToolbarDisabled(btnSelCut, !hasSel);
+  setToolbarDisabled(btnSelExport, !hasSel);
+  setToolbarDisabled(btnSelClear, !hasSel && !inPaste);
+  setToolbarDisabled(btnSelPaste, !hasClip);
+  setToolbarDisabled(btnStampFlipH, !hasClip);
+  setToolbarDisabled(btnStampFlipV, !hasClip);
+  setToolbarDisabled(btnStampRot, !hasClip);
+
+  btnSelPaste.setAttribute('aria-pressed', inPaste ? 'true' : 'false');
+  btnStampTrans.setAttribute('aria-pressed', state.transparentWhite ? 'true' : 'false');
+
+  if (inPaste && clipboard) {
+    clipboardStatus.textContent = `Stamp ${clipboard.w}×${clipboard.h} · Click to stamp`;
+  } else if (state.selection) {
+    const clipInfo = clipboard ? ` · Clip ${clipboard.w}×${clipboard.h}` : '';
+    clipboardStatus.textContent = `Sel ${state.selection.w}×${state.selection.h}${clipInfo}`;
+  } else if (clipboard) {
+    clipboardStatus.textContent = `Clip ${clipboard.w}×${clipboard.h}`;
+  } else {
+    clipboardStatus.textContent = 'No selection';
+  }
+}
+
+function cursorForTool(toolName: ToolName): string {
+  if (toolName === 'pan') return 'grab';
+  if (toolName === 'paste') return 'copy';
+  return 'crosshair';
+}
+
 function selectTool(toolName: ToolName): void {
+  if (toolName === 'paste' && !clipboard) {
+    showToast('Copy an area first before pasting');
+    return;
+  }
+  if (toolName !== 'paste') {
+    state.previousTool = toolName;
+  }
+  if (toolName !== 'select') {
+    state.exportAfterSelect = false;
+  }
   state.tool = toolName;
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.tool-btn')) {
     const active = btn.dataset.tool === toolName;
     btn.classList.toggle('is-active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
-  pixelCanvas.style.cursor = toolName === 'pan' ? 'grab' : 'crosshair';
+  pixelCanvas.style.cursor = cursorForTool(toolName);
+  updateClipboardUI();
   scheduleRender();
 }
+
+function copySelection(silentToast = false): boolean {
+  const sel = state.selection;
+  if (!sel) return false;
+  if (sel.w > MAX_CLIPBOARD_DIM || sel.h > MAX_CLIPBOARD_DIM) {
+    showToast(`Selection too large to copy (max ${MAX_CLIPBOARD_DIM}×${MAX_CLIPBOARD_DIM})`);
+    return false;
+  }
+  clipboard = captureSelectionPixels(sel);
+  rebuildClipboardPreview();
+  updateClipboardUI();
+  if (!silentToast) {
+    showToast(`Copied ${clipboard.w}×${clipboard.h} — click Paste or Ctrl+V to stamp`);
+  }
+  return true;
+}
+
+function eraseSelection(): boolean {
+  const sel = state.selection;
+  if (!sel) return false;
+  if (viewportSendTimer !== null) {
+    sendViewportNow();
+  }
+  const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
+  if (sel.w > MAX_VIEWPORT_W || sel.h > MAX_VIEWPORT_H || !rectWithinBounds(sel, bounds)) {
+    showToast('Move selection into view before cutting or erasing');
+    return false;
+  }
+
+  const x1 = sel.x + BigInt(sel.w - 1);
+  const y1 = sel.y + BigInt(sel.h - 1);
+  fillWorldRectLocal(sel, '#ffffff');
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(encodeShape(TOOL.RECT_FILLED, sel.x, sel.y, x1, y1, 255, 255, 255, 1));
+  }
+  state.selection = null;
+  updateClipboardUI();
+  scheduleRender();
+  return true;
+}
+
+function cutSelection(): void {
+  const sel = state.selection;
+  if (!sel) return;
+  if (sel.w > MAX_CLIPBOARD_DIM || sel.h > MAX_CLIPBOARD_DIM) {
+    showToast(`Selection too large to cut (max ${MAX_CLIPBOARD_DIM}×${MAX_CLIPBOARD_DIM})`);
+    return;
+  }
+  if (viewportSendTimer !== null) {
+    sendViewportNow();
+  }
+  const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
+  if (!rectWithinBounds(sel, bounds)) {
+    showToast('Move selection into view before cutting');
+    return;
+  }
+  if (!copySelection(true)) return;
+  if (eraseSelection() && clipboard) {
+    showToast(`Cut ${clipboard.w}×${clipboard.h} — click Paste or Ctrl+V to stamp`);
+  }
+}
+
+function enterPasteMode(): void {
+  if (!clipboard) {
+    showToast('Nothing copied yet — use Select (S) and Copy first');
+    return;
+  }
+  const minVX = state.camX;
+  const maxVX = state.camX + BigInt(state.viewW - 1);
+  const minVY = state.camY;
+  const maxVY = state.camY + BigInt(state.viewH - 1);
+  if (state.hoverWX < minVX || state.hoverWX > maxVX || state.hoverWY < minVY || state.hoverWY > maxVY) {
+    state.hoverWX = state.camX + BigInt(Math.floor(state.viewW / 2));
+    state.hoverWY = state.camY + BigInt(Math.floor(state.viewH / 2));
+  }
+  selectTool('paste');
+  showToast(`Stamp mode (${clipboard.w}×${clipboard.h}) — click canvas to stamp, Esc to exit`);
+}
+
+function exitPasteMode(): void {
+  if (state.tool !== 'paste') return;
+  selectTool(state.previousTool || 'pencil');
+}
+
+function clearSelectionOrPaste(): void {
+  if (state.tool === 'paste') {
+    exitPasteMode();
+    showToast('Exited stamp mode');
+    return;
+  }
+  if (state.selection) {
+    state.selection = null;
+    updateClipboardUI();
+    scheduleRender();
+    showToast('Selection cleared');
+  }
+}
+
+function stampClipboardAt(wx: bigint, wy: bigint): void {
+  if (!clipboard) return;
+  if (viewportSendTimer !== null) {
+    sendViewportNow();
+  }
+  const [ox, oy] = stampTopLeft(wx, wy, clipboard.w, clipboard.h);
+  const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
+  const res = buildStampBatches(clipboard, ox, oy, bounds, state.transparentWhite);
+  if (res.totalPixels === 0) {
+    if (res.clippedPixels > 0) {
+      showToast('Stamp is outside editable viewport area');
+    } else if (state.transparentWhite) {
+      showToast('Nothing to stamp — toggle Skip White off to paste blank pixels');
+    }
+    return;
+  }
+
+  for (const batch of res.batches) {
+    applyPixelBatchLocal(batch.baseX, batch.baseY, batch.pixels);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(encodePixelBatch(batch.baseX, batch.baseY, batch.pixels));
+    }
+  }
+  scheduleRender();
+  if (res.clippedPixels > 0) {
+    showToast(`Stamped ${clipboard.w}×${clipboard.h} (${res.clippedPixels} px clipped)`);
+  } else {
+    showToast(`Stamped ${clipboard.w}×${clipboard.h}`);
+  }
+}
+
+function onToolbarAction(btn: HTMLButtonElement, fn: () => void): void {
+  btn.addEventListener('click', () => {
+    if (btn.getAttribute('aria-disabled') === 'true') return;
+    fn();
+  });
+}
+
+onToolbarAction(btnSelCopy, () => copySelection());
+onToolbarAction(btnSelCut, () => cutSelection());
+onToolbarAction(btnSelExport, () => {
+  const sel = state.selection;
+  if (!sel) return;
+  openExportWithBounds(sel.x, sel.y, Math.min(MAX_EXPORT_W, sel.w), Math.min(MAX_EXPORT_H, sel.h));
+});
+onToolbarAction(btnSelClear, () => clearSelectionOrPaste());
+onToolbarAction(btnSelPaste, () => {
+  if (state.tool === 'paste') {
+    exitPasteMode();
+    showToast('Exited stamp mode');
+  } else {
+    enterPasteMode();
+  }
+});
+onToolbarAction(btnStampFlipH, () => {
+  if (!clipboard) return;
+  clipboard = flipHorizontal(clipboard);
+  rebuildClipboardPreview();
+  updateClipboardUI();
+  scheduleRender();
+  showToast('Flipped stamp horizontally');
+});
+onToolbarAction(btnStampFlipV, () => {
+  if (!clipboard) return;
+  clipboard = flipVertical(clipboard);
+  rebuildClipboardPreview();
+  updateClipboardUI();
+  scheduleRender();
+  showToast('Flipped stamp vertically');
+});
+onToolbarAction(btnStampRot, () => {
+  if (!clipboard) return;
+  clipboard = rotateClockwise90(clipboard);
+  rebuildClipboardPreview();
+  updateClipboardUI();
+  scheduleRender();
+  showToast(`Rotated stamp to ${clipboard.w}×${clipboard.h}`);
+});
+btnStampTrans.addEventListener('click', () => {
+  state.transparentWhite = !state.transparentWhite;
+  rebuildClipboardPreview();
+  updateClipboardUI();
+  scheduleRender();
+  showToast(state.transparentWhite ? 'Skip White enabled (white transparent)' : 'Skip White disabled (opaque stamp)');
+});
 
 for (const btn of document.querySelectorAll<HTMLButtonElement>('.tool-btn')) {
   btn.addEventListener('click', () => {
@@ -1234,9 +1806,42 @@ function isTypingTarget(target: EventTarget | null): boolean {
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Shift') {
     state.shiftHeld = true;
-    if (state.dragging && state.dragMode === 'shape') scheduleRender();
+    if (state.dragging && (state.dragMode === 'shape' || state.dragMode === 'select')) scheduleRender();
   }
   if (isTypingTarget(e.target) || document.querySelector('dialog[open]')) return;
+
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const lower = e.key.toLowerCase();
+    const selectedText = window.getSelection()?.toString() ?? '';
+    if (lower === 'c' && state.selection && !selectedText) {
+      e.preventDefault();
+      copySelection();
+    } else if (lower === 'x' && state.selection && !selectedText) {
+      e.preventDefault();
+      cutSelection();
+    } else if (lower === 'v' && clipboard) {
+      e.preventDefault();
+      enterPasteMode();
+    }
+    return;
+  }
+  if (e.altKey) return;
+
+  if (e.key === 'Escape') {
+    if (state.tool === 'paste' || state.selection !== null) {
+      e.preventDefault();
+      clearSelectionOrPaste();
+    }
+    return;
+  }
+
+  if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (state.selection !== null) {
+      e.preventDefault();
+      if (eraseSelection()) showToast('Selection erased');
+    }
+    return;
+  }
 
   if (e.code === 'Space') {
     e.preventDefault();
@@ -1253,7 +1858,10 @@ window.addEventListener('keydown', (e) => {
     case 'c': selectTool('circle'); break;
     case 'i': selectTool('eyedropper'); break;
     case 'h': selectTool('pan'); break;
-    case 'x': selectTool('export-select'); break;
+    case 's':
+    case 'x':
+      selectTool('select');
+      break;
     case '=':
     case '+':
       stepZoom(1);
@@ -1283,11 +1891,11 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.key === 'Shift') {
     state.shiftHeld = false;
-    if (state.dragging && state.dragMode === 'shape') scheduleRender();
+    if (state.dragging && (state.dragMode === 'shape' || state.dragMode === 'select')) scheduleRender();
   }
   if (e.code === 'Space') {
     state.spaceHeld = false;
-    pixelCanvas.style.cursor = state.tool === 'pan' ? 'grab' : 'crosshair';
+    pixelCanvas.style.cursor = cursorForTool(state.tool);
   }
 });
 
@@ -1557,8 +2165,15 @@ function openExportWithBounds(x: bigint, y: bigint, w: number, h: number): void 
 }
 
 byId<HTMLButtonElement>('btn-export-open').addEventListener('click', () => {
-  if (!inputExpW.value) populateExportViewport();
-  else {
+  if (state.selection) {
+    inputExpX.value = state.selection.x.toString();
+    inputExpY.value = state.selection.y.toString();
+    inputExpW.value = String(Math.min(MAX_EXPORT_W, state.selection.w));
+    inputExpH.value = String(Math.min(MAX_EXPORT_H, state.selection.h));
+    exportError.hidden = true;
+  } else if (!inputExpW.value) {
+    populateExportViewport();
+  } else {
     inputExpX.value = state.camX.toString();
     inputExpY.value = state.camY.toString();
   }
@@ -1582,8 +2197,9 @@ byId<HTMLButtonElement>('btn-exp-1080').addEventListener('click', () => {
   inputExpH.value = '1080';
 });
 byId<HTMLButtonElement>('btn-exp-select').addEventListener('click', () => {
+  state.exportAfterSelect = true;
   exportDialog.close('select');
-  selectTool('export-select');
+  selectTool('select');
   showToast('Drag across the canvas to select an export area');
 });
 
@@ -1659,8 +2275,10 @@ exportForm.addEventListener('submit', (e) => {
 
 // --- Startup ---
 initDialogFallbacks();
+initToolbarRovingFallback(clipboardToolbar);
 buildPalette();
 selectTool('pencil');
+updateClipboardUI();
 populateExportViewport();
 
 const ro = new ResizeObserver(() => updateViewportDimensions());

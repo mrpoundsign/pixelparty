@@ -53,7 +53,7 @@
           <button type="button" class="tool-btn" data-tool="circle" aria-pressed="false" title="Circle / Ellipse (C) — hold Shift for circle">Circle</button>
           <button type="button" class="tool-btn" data-tool="eyedropper" aria-pressed="false" title="Eyedropper (I / Alt+Click)">Pick</button>
           <button type="button" class="tool-btn" data-tool="pan" aria-pressed="false" title="Pan (H / Space+Drag / Right-Drag)">Pan</button>
-          <button type="button" class="tool-btn" data-tool="export-select" aria-pressed="false" title="Drag export box (X)">Select</button>
+          <button type="button" class="tool-btn" data-tool="select" aria-pressed="false" title="Marquee Select (S / X) — Copy, Cut, Paste, or Export">Select</button>
         </div>
 
         <div class="checkbox-row">
@@ -96,6 +96,24 @@
     </aside>
 
     <section class="stage-column" aria-label="Pixel canvas viewport">
+      <div id="clipboard-toolbar" class="clipboard-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Selection and stamp actions" aria-controls="pixel-canvas">
+        <div class="toolbar-group" role="group" aria-label="Selection actions">
+          <button type="button" id="btn-sel-copy" class="tb-btn" aria-disabled="true" title="Copy selection (Ctrl+C)">Copy</button>
+          <button type="button" id="btn-sel-cut" class="tb-btn" aria-disabled="true" title="Cut selection (Ctrl+X)">Cut</button>
+          <button type="button" id="btn-sel-export" class="tb-btn" aria-disabled="true" title="Export active selection as PNG">Export</button>
+          <button type="button" id="btn-sel-clear" class="tb-btn" aria-disabled="true" title="Clear selection or exit paste (Esc)">Clear</button>
+        </div>
+        <span class="toolbar-sep" role="separator" aria-orientation="vertical"></span>
+        <div class="toolbar-group" role="group" aria-label="Paste stamp controls">
+          <button type="button" id="btn-sel-paste" class="tb-btn" aria-pressed="false" aria-disabled="true" title="Toggle Paste ghost stamp (Ctrl+V)">Paste</button>
+          <button type="button" id="btn-stamp-fliph" class="tb-btn" aria-disabled="true" title="Flip stamp horizontally">Flip H</button>
+          <button type="button" id="btn-stamp-flipv" class="tb-btn" aria-disabled="true" title="Flip stamp vertically">Flip V</button>
+          <button type="button" id="btn-stamp-rot" class="tb-btn" aria-disabled="true" title="Rotate stamp 90° clockwise">Rot 90°</button>
+          <button type="button" id="btn-stamp-trans" class="tb-btn" aria-pressed="true" title="Skip pure white (#ffffff) pixels when stamping">Skip White</button>
+        </div>
+        <span id="clipboard-status" class="clipboard-status mono-readout">No selection</span>
+      </div>
+
       <div id="stage-frame" class="stage-frame">
         <canvas id="pixel-canvas" width="800" height="600" aria-label="Interactive pixel canvas"></canvas>
         <canvas id="overlay-canvas" width="800" height="600" aria-hidden="true"></canvas>
@@ -120,6 +138,7 @@
           <span id="tel-region" class="mono-readout">0, 0</span>
         </div>
       </footer>
+      <p id="a11y-status" class="visually-hidden" role="status"></p>
     </section>
 
     <aside class="social-rail" aria-label="Regional chat and bookmarks">
@@ -270,6 +289,8 @@
         <li><strong>Pan:</strong> Hold <kbd>Space</kbd> + drag, Middle-click drag, Right-click drag, Pan tool (<kbd>H</kbd>), or Arrow keys.</li>
         <li><strong>Zoom:</strong> Mouse wheel or <kbd>+</kbd> / <kbd>-</kbd> (viewport capped at 800×600 pixels).</li>
         <li><strong>Eyedropper:</strong> Press <kbd>I</kbd> or hold <kbd>Alt</kbd> + click any pixel.</li>
+        <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (or <kbd>X</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em>.</li>
+        <li><strong>Paste Ghost Stamp:</strong> Press <kbd>Ctrl+V</kbd> (or click <em>Paste</em>) to float a ghost preview under your cursor; click (or touch-drag and release) to stamp repeatedly. Flip/Rotate or toggle <em>Skip White</em> in the bar; press <kbd>Esc</kbd> to exit.</li>
         <li><strong>Hashtag Bookmarks:</strong> Visit <code>/#anyword</code> in the URL bar to hash deterministically into 64-bit world space.</li>
         <li><strong>Regional Chat:</strong> Chat is scoped to your local 2048×2048 region (plus neighboring 3×3 cells). Click any message coordinate to jump there.</li>
       </ul>

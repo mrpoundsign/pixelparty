@@ -1,3 +1,5 @@
+export const MAX_PIXEL_BATCH = 4096;
+
 export const OP = Object.freeze({
   HELLO: 0x01,
   VIEWPORT: 0x02,

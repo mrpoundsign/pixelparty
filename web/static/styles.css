@@ -481,6 +481,104 @@ button:hover {
   color: var(--muted);
 }
 
+/* Selection & Stamp Toolbar */
+.clipboard-bar {
+  width: 100%;
+  max-width: 800px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.5rem;
+  padding: 0.4rem 0.6rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.toolbar-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.toolbar-sep {
+  display: inline-block;
+  align-self: stretch;
+  min-block-size: 1.4rem;
+  border-inline-start: 1px solid var(--border);
+  margin-inline: 0.1rem;
+}
+
+.tb-btn {
+  min-inline-size: 24px;
+  min-block-size: 28px;
+  padding: 0.25rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tb-btn {
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+}
+
+@media (hover: hover) {
+  .tb-btn:not([aria-disabled="true"]):hover {
+    border-color: var(--accent);
+  }
+}
+
+.tb-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.tb-btn[aria-disabled="true"] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.tb-btn[aria-disabled="true"]:hover {
+  border-color: var(--border);
+}
+
+@media (pointer: coarse) {
+  .tb-btn {
+    min-block-size: 38px;
+    padding: 0.35rem 0.65rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .toolbar-sep {
+    border-inline-start-color: ButtonText;
+  }
+  .tb-btn[aria-pressed="true"] {
+    background: Highlight;
+    color: HighlightText;
+    border-color: ButtonText;
+    outline: 2px solid Highlight;
+  }
+  .tb-btn[aria-disabled="true"] {
+    color: GrayText;
+    border-color: GrayText;
+  }
+}
+
+.clipboard-status {
+  margin-inline-start: auto;
+  font-size: 0.75rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 /* Regional Chat & Bookmarks */
 .mono-badge {
   font-size: 0.75rem;
