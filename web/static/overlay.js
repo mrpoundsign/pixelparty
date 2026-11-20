@@ -460,6 +460,7 @@ var OP = Object.freeze({
   CURSOR_LEAVE: 137,
   STROKE_BROADCAST: 138,
   CHUNK_SPARSE: 139,
+  CLAIMS_CHANGED: 140,
   ERROR: 143
 });
 var encoder = new TextEncoder();
@@ -620,6 +621,9 @@ function decodeMessage(buffer) {
     }
     case OP.CURSOR_LEAVE: {
       return { op, clientId: view.getUint32(1, false) };
+    }
+    case OP.CLAIMS_CHANGED: {
+      return { op };
     }
     case OP.ERROR: {
       const [message] = readU16String(view, bytes, 1);

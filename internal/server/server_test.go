@@ -13,6 +13,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/hub"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 	"github.com/mrpoundsign/pixelparty/internal/world"
@@ -25,8 +26,13 @@ func setupTestServer(t *testing.T) (http.Handler, *world.World) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cm, err := claims.New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	w := world.New(st, 64, time.Hour)
 	h := hub.New(w, st)
+	h.SetClaims(cm)
 	staticFS := fstest.MapFS{
 		"index.html":   {Data: []byte("<!doctype html><html><body>ok</body></html>")},
 		"overlay.html": {Data: []byte("<!doctype html><html><body>overlay-ok</body></html>")},
@@ -36,7 +42,7 @@ func setupTestServer(t *testing.T) (http.Handler, *world.World) {
 		_ = w.Close(context.Background())
 		_ = st.Close()
 	})
-	return New(w, h, st, staticFS), w
+	return New(w, h, st, cm, staticFS), w
 }
 
 func TestHTTPEndpoints(t *testing.T) {
@@ -129,6 +135,117 @@ func TestHTTPEndpoints(t *testing.T) {
 		}
 		if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
 			t.Fatalf("%s Content-Type = %q", p, ct)
+		}
+	}
+}
+
+func TestClaimsHTTPAndRBAC(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	doJSON := func(method, url, user, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != "" {
+			buf.WriteString(body)
+		}
+		req := httptest.NewRequest(method, url, &buf)
+		if user != "" {
+			req.Header.Set("X-PixelParty-User", user)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create claim for Alice.
+	rec := doJSON(http.MethodPost, "/api/claims", "Alice", `{"minX":"0","minY":"0","maxX":"99","maxY":"99"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create claim status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created claimDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Width != 100 || created.Height != 100 || created.Owner != "Alice" {
+		t.Fatalf("unexpected created claim: %+v", created)
+	}
+
+	// Second claim by Alice rejected 409 Conflict.
+	if r2 := doJSON(http.MethodPost, "/api/claims", "alice", `{"minX":"500","minY":"500","maxX":"520","maxY":"520"}`); r2.Code != http.StatusConflict {
+		t.Fatalf("duplicate claim status=%d, want 409", r2.Code)
+	}
+
+	// Overlap by Bob rejected 409 Conflict; adjacent succeeds.
+	if rOv := doJSON(http.MethodPost, "/api/claims", "Bob", `{"minX":"99","minY":"99","maxX":"150","maxY":"150"}`); rOv.Code != http.StatusConflict {
+		t.Fatalf("overlap claim status=%d, want 409", rOv.Code)
+	}
+	if rAdj := doJSON(http.MethodPost, "/api/claims", "Bob", `{"minX":"100","minY":"0","maxX":"149","maxY":"49"}`); rAdj.Code != http.StatusCreated {
+		t.Fatalf("adjacent claim status=%d body=%s", rAdj.Code, rAdj.Body.String())
+	}
+
+	// Owner Alice grants Carol admin; Carol grants Dave editor; Dave cannot grant Eve (403).
+	if rM := doJSON(http.MethodPut, "/api/claims/1/members", "Alice", `{"username":"Carol","role":"admin"}`); rM.Code != http.StatusOK {
+		t.Fatalf("owner add admin status=%d body=%s", rM.Code, rM.Body.String())
+	}
+	if rM := doJSON(http.MethodPut, "/api/claims/1/members", "Carol", `{"username":"Dave","role":"editor"}`); rM.Code != http.StatusOK {
+		t.Fatalf("admin add editor status=%d body=%s", rM.Code, rM.Body.String())
+	}
+	if rM := doJSON(http.MethodPut, "/api/claims/1/members", "Dave", `{"username":"Eve","role":"editor"}`); rM.Code != http.StatusForbidden {
+		t.Fatalf("editor add member status=%d, want 403", rM.Code)
+	}
+	if rM := doJSON(http.MethodPut, "/api/claims/1/members", "Carol", `{"username":"Eve","role":"admin"}`); rM.Code != http.StatusForbidden {
+		t.Fatalf("admin promote admin status=%d, want 403", rM.Code)
+	}
+
+	// Search by owner type-ahead finds Bob.
+	rSearch := doJSON(http.MethodGet, "/api/claims/search?q=bo", "", "")
+	if rSearch.Code != http.StatusOK || !bytes.Contains(rSearch.Body.Bytes(), []byte(`"Bob"`)) {
+		t.Fatalf("search status=%d body=%s", rSearch.Code, rSearch.Body.String())
+	}
+
+	// mine=1 for Dave returns collaborating claim.
+	rMine := doJSON(http.MethodGet, "/api/claims?mine=1", "dave", "")
+	if rMine.Code != http.StatusOK || !bytes.Contains(rMine.Body.Bytes(), []byte(`"Alice"`)) {
+		t.Fatalf("mine=1 dave status=%d body=%s", rMine.Code, rMine.Body.String())
+	}
+
+	// Carol removes Dave, then unauthorized Bob tries to delete Alice's claim (403).
+	if rDelM := doJSON(http.MethodDelete, "/api/claims/1/members/Dave", "Carol", ""); rDelM.Code != http.StatusOK {
+		t.Fatalf("admin remove editor status=%d body=%s", rDelM.Code, rDelM.Body.String())
+	}
+	if rDelBad := doJSON(http.MethodDelete, "/api/claims/1", "Bob", ""); rDelBad.Code != http.StatusForbidden {
+		t.Fatalf("non-owner delete status=%d, want 403", rDelBad.Code)
+	}
+
+	// Alice deletes her claim and can now create a new one.
+	if rDelOk := doJSON(http.MethodDelete, "/api/claims/1", "alice", ""); rDelOk.Code != http.StatusOK {
+		t.Fatalf("owner delete status=%d body=%s", rDelOk.Code, rDelOk.Body.String())
+	}
+	if rNew := doJSON(http.MethodPost, "/api/claims", "Alice", `{"minX":"500","minY":"500","maxX":"520","maxY":"520"}`); rNew.Code != http.StatusCreated {
+		t.Fatalf("re-claim after delete status=%d body=%s", rNew.Code, rNew.Body.String())
+	}
+
+	// Replacing Alice's claim onto Bob's bounds fails 409 without losing Alice's existing claim.
+	if rRepBad := doJSON(http.MethodPost, "/api/claims", "Alice", `{"minX":"120","minY":"0","maxX":"200","maxY":"100","replace":true}`); rRepBad.Code != http.StatusConflict {
+		t.Fatalf("replace overlapping Bob status=%d body=%s, want 409", rRepBad.Code, rRepBad.Body.String())
+	}
+	if rCheckAlice := doJSON(http.MethodGet, "/api/claims?mine=1", "Alice", ""); rCheckAlice.Code != http.StatusOK || !bytes.Contains(rCheckAlice.Body.Bytes(), []byte(`"maxX":"520"`)) {
+		t.Fatalf("Alice claim missing after rejected replace: status=%d body=%s", rCheckAlice.Code, rCheckAlice.Body.String())
+	}
+
+	// Replacing Alice's claim onto bounds overlapping her own previous claim succeeds (201) with updated bounds.
+	if rRepOk := doJSON(http.MethodPost, "/api/claims", "alice", `{"minX":"510","minY":"510","maxX":"1021","maxY":"1021","replace":true}`); rRepOk.Code != http.StatusCreated {
+		t.Fatalf("valid replace status=%d body=%s, want 201", rRepOk.Code, rRepOk.Body.String())
+	} else {
+		var rep claimDTO
+		if err := json.Unmarshal(rRepOk.Body.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.Width != 512 || rep.Height != 512 || rep.MinX != "510" || rep.MaxX != "1021" {
+			t.Fatalf("unexpected replaced DTO: %+v", rep)
 		}
 	}
 }

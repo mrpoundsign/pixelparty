@@ -20,6 +20,7 @@ export const OP = Object.freeze({
   CURSOR_LEAVE: 0x89,
   STROKE_BROADCAST: 0x8a,
   CHUNK_SPARSE: 0x8b,
+  CLAIMS_CHANGED: 0x8c,
   ERROR: 0x8f,
 } as const);
 
@@ -102,6 +103,7 @@ export type ServerMessage =
       username: string;
     }
   | { op: typeof OP.CURSOR_LEAVE; clientId: number }
+  | { op: typeof OP.CLAIMS_CHANGED }
   | { op: typeof OP.ERROR; message: string }
   | { op: 0; rawOp: number };
 
@@ -377,6 +379,9 @@ export function decodeMessage(buffer: ArrayBuffer): ServerMessage {
     }
     case OP.CURSOR_LEAVE: {
       return { op, clientId: view.getUint32(1, false) };
+    }
+    case OP.CLAIMS_CHANGED: {
+      return { op };
     }
     case OP.ERROR: {
       const [message] = readU16String(view, bytes, 1);

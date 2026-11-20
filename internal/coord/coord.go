@@ -19,6 +19,8 @@ const (
 	MaxViewportH = 600
 	MaxExportW   = 1920
 	MaxExportH   = 1080
+	MaxClaimW    = 512
+	MaxClaimH    = 512
 	GuardMargin  = int64(1 << 20) // 1,048,576 guard margin against int64 overflow
 	MinWorld     = math.MinInt64 + GuardMargin
 	MaxWorld     = math.MaxInt64 - GuardMargin

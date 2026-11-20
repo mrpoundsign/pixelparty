@@ -7,6 +7,8 @@ var MAX_VIEWPORT_W = 800;
 var MAX_VIEWPORT_H = 600;
 var MAX_EXPORT_W = 1920;
 var MAX_EXPORT_H = 1080;
+var MAX_CLAIM_W = 512;
+var MAX_CLAIM_H = 512;
 var GUARD_MARGIN = 1n << 20n;
 var MIN_WORLD = -(1n << 63n) + GUARD_MARGIN;
 var MAX_WORLD = (1n << 63n) - 1n - GUARD_MARGIN;
@@ -513,6 +515,7 @@ var OP = Object.freeze({
   CURSOR_LEAVE: 137,
   STROKE_BROADCAST: 138,
   CHUNK_SPARSE: 139,
+  CLAIMS_CHANGED: 140,
   ERROR: 143
 });
 var encoder = new TextEncoder();
@@ -758,6 +761,9 @@ function decodeMessage(buffer) {
     }
     case OP.CURSOR_LEAVE: {
       return { op, clientId: view.getUint32(1, false) };
+    }
+    case OP.CLAIMS_CHANGED: {
+      return { op };
     }
     case OP.ERROR: {
       const [message] = readU16String(view, bytes, 1);
@@ -1114,6 +1120,114 @@ function buildOverlayURL(origin, opts) {
   return `${baseOrigin}/overlay/${targetSeg}/${w}x${h}${query ? `?${query}` : ""}`;
 }
 
+// web/src/claims.ts
+function normalizeUserKey(raw) {
+  return raw.trim().toLowerCase();
+}
+function parseClaimDTO(dto) {
+  return {
+    id: dto.id,
+    owner: dto.owner,
+    ownerKey: dto.ownerKey || normalizeUserKey(dto.owner),
+    minX: BigInt(dto.minX),
+    minY: BigInt(dto.minY),
+    maxX: BigInt(dto.maxX),
+    maxY: BigInt(dto.maxY),
+    width: dto.width,
+    height: dto.height,
+    createdAt: dto.createdAt,
+    members: (dto.members ?? []).map((m) => ({
+      username: m.username,
+      userKey: normalizeUserKey(m.username),
+      role: m.role
+    }))
+  };
+}
+function claimRoleForUser(claim, username) {
+  const key = normalizeUserKey(username);
+  if (!key) return "viewer";
+  if (claim.ownerKey === key) return "owner";
+  for (const m of claim.members) {
+    if (m.userKey === key) return m.role;
+  }
+  return "viewer";
+}
+function canUserDrawInClaim(claim, username) {
+  const role = claimRoleForUser(claim, username);
+  return role === "owner" || role === "admin" || role === "editor";
+}
+function rectsOverlap(aMinX, aMinY, aMaxX, aMaxY, bMinX, bMinY, bMaxX, bMaxY) {
+  return aMinX <= bMaxX && aMaxX >= bMinX && aMinY <= bMaxY && aMaxY >= bMinY;
+}
+function claimCenter(claim) {
+  return [
+    claim.minX + BigInt(Math.floor(claim.width / 2)),
+    claim.minY + BigInt(Math.floor(claim.height / 2))
+  ];
+}
+function viewportClaimBounds(camX, camY, viewW, viewH) {
+  const safeW = Math.max(1, Math.trunc(viewW));
+  const safeH = Math.max(1, Math.trunc(viewH));
+  const centerX = camX + BigInt(Math.floor(safeW / 2));
+  const centerY = camY + BigInt(Math.floor(safeH / 2));
+  const rawMinX = centerX - BigInt(Math.floor(MAX_CLAIM_W / 2));
+  const rawMinY = centerY - BigInt(Math.floor(MAX_CLAIM_H / 2));
+  const maxAllowedMinX = MAX_WORLD - BigInt(MAX_CLAIM_W - 1);
+  const maxAllowedMinY = MAX_WORLD - BigInt(MAX_CLAIM_H - 1);
+  let minX = clampWorld(rawMinX);
+  if (minX > maxAllowedMinX) minX = maxAllowedMinX;
+  let minY = clampWorld(rawMinY);
+  if (minY > maxAllowedMinY) minY = maxAllowedMinY;
+  return {
+    minX,
+    minY,
+    maxX: minX + BigInt(MAX_CLAIM_W - 1),
+    maxY: minY + BigInt(MAX_CLAIM_H - 1),
+    width: MAX_CLAIM_W,
+    height: MAX_CLAIM_H
+  };
+}
+function findBlockingClaimForPoint(claims, x, y, username) {
+  for (const cl of claims) {
+    if (x >= cl.minX && x <= cl.maxX && y >= cl.minY && y <= cl.maxY) {
+      if (!canUserDrawInClaim(cl, username)) {
+        return cl;
+      }
+    }
+  }
+  return null;
+}
+function normalizeRectBounds(minX, minY, maxX, maxY) {
+  return [
+    minX < maxX ? minX : maxX,
+    minY < maxY ? minY : maxY,
+    minX < maxX ? maxX : minX,
+    minY < maxY ? maxY : minY
+  ];
+}
+function findBlockingClaimForRect(claims, minX, minY, maxX, maxY, username) {
+  const [loX, loY, hiX, hiY] = normalizeRectBounds(minX, minY, maxX, maxY);
+  for (const cl of claims) {
+    if (rectsOverlap(loX, loY, hiX, hiY, cl.minX, cl.minY, cl.maxX, cl.maxY)) {
+      if (!canUserDrawInClaim(cl, username)) {
+        return cl;
+      }
+    }
+  }
+  return null;
+}
+function findOverlappingOtherClaim(claims, minX, minY, maxX, maxY, username) {
+  const userKey = normalizeUserKey(username);
+  const [loX, loY, hiX, hiY] = normalizeRectBounds(minX, minY, maxX, maxY);
+  for (const cl of claims) {
+    if (cl.ownerKey === userKey) continue;
+    if (rectsOverlap(loX, loY, hiX, hiY, cl.minX, cl.minY, cl.maxX, cl.maxY)) {
+      return cl;
+    }
+  }
+  return null;
+}
+
 // web/src/app.ts
 var PALETTE = [
   "#000000",
@@ -1173,6 +1287,7 @@ var btnSelCopy = byId("btn-sel-copy");
 var btnSelCut = byId("btn-sel-cut");
 var btnSelExport = byId("btn-sel-export");
 var btnSelOverlay = byId("btn-sel-overlay");
+var btnSelClaim = byId("btn-sel-claim");
 var btnSelClear = byId("btn-sel-clear");
 var btnSelPaste = byId("btn-sel-paste");
 var btnStampFlipH = byId("btn-stamp-fliph");
@@ -1195,6 +1310,10 @@ var colorHex = byId("color-hex");
 var paletteGrid = byId("palette-swatches");
 var optFill = byId("opt-fill");
 var optGrid = byId("opt-grid");
+var optShowClaims = byId("opt-show-claims");
+var claimSearchInput = byId("claim-search-input");
+var claimSearchResults = byId("claim-search-results");
+var claimSearchStatus = byId("claim-search-status");
 var chatLog = byId("chat-log");
 var chatForm = byId("chat-form");
 var chatInput = byId("chat-input");
@@ -1232,6 +1351,33 @@ var overlayDimsHint = byId("overlay-dims-hint");
 var btnOvOpen = byId("btn-ov-open");
 var overlayError = byId("overlay-error");
 var overlayForm = byId("overlay-form");
+var claimsDialog = byId("claims-dialog");
+var claimOverwriteWarning = byId("claim-overwrite-warning");
+var claimOverlapWarning = byId("claim-overlap-warning");
+var claimOverwriteConfirmRow = byId("claim-overwrite-confirm-row");
+var claimOverwriteConfirmText = byId("claim-overwrite-confirm-text");
+var btnClaimOverwriteConfirm = byId("btn-claim-overwrite-confirm");
+var btnClaimOverwriteCancel = byId("btn-claim-overwrite-cancel");
+var myClaimOwned = byId("my-claim-owned");
+var claimVpPreview = byId("claim-vp-preview");
+var btnClaimViewport = byId("btn-claim-viewport");
+var claimSelPreview = byId("claim-sel-preview");
+var btnClaimSelect = byId("btn-claim-select");
+var btnClaimCreate = byId("btn-claim-create");
+var myClaimSize = byId("my-claim-size");
+var myClaimBounds = byId("my-claim-bounds");
+var btnClaimJump = byId("btn-claim-jump");
+var btnClaimDelete = byId("btn-claim-delete");
+var claimDeleteConfirmRow = byId("claim-delete-confirm-row");
+var btnClaimDeleteConfirm = byId("btn-claim-delete-confirm");
+var btnClaimDeleteCancel = byId("btn-claim-delete-cancel");
+var claimMemberForm = byId("claim-member-form");
+var inputClaimMember = byId("input-claim-member");
+var inputClaimRole = byId("input-claim-role");
+var claimMembersList = byId("claim-members-list");
+var collabClaimsSection = byId("collab-claims-section");
+var collabClaimsList = byId("collab-claims-list");
+var claimsError = byId("claims-error");
 var state = {
   username: (localStorage.getItem("pixelparty_username") || "").trim() || "Artist",
   clientId: 0,
@@ -1281,6 +1427,12 @@ var pendingStroke = null;
 var remoteCursors = /* @__PURE__ */ new Map();
 var clipboard = null;
 var clipboardPreviewCanvas = null;
+var visibleClaims = [];
+var ownedClaim = null;
+var collabClaims = [];
+var pendingClaimAction = null;
+var visibleClaimsFetchTimer = null;
+var lastClaimBlockedAt = 0;
 var ws = null;
 var hasConnectedOnce = false;
 var pendingHelloName = null;
@@ -1706,18 +1858,84 @@ function drawMarqueeBox(minX, minY, wPx, hPx, strokeColor, fillColor, label) {
   }
   overlayCtx.restore();
 }
+function drawClaimBox(cl) {
+  const role = claimRoleForUser(cl, state.username);
+  let strokeColor = "#ef4444";
+  let fillColor = "rgba(239, 68, 68, 0.06)";
+  let label = `\u{1F512} ${cl.owner}`;
+  let dashed = true;
+  if (role === "owner") {
+    strokeColor = "#f59e0b";
+    fillColor = "rgba(245, 158, 11, 0.08)";
+    label = `\u2605 ${cl.owner} (yours)`;
+    dashed = false;
+  } else if (role === "admin" || role === "editor") {
+    strokeColor = "#10b981";
+    fillColor = "rgba(16, 185, 129, 0.08)";
+    label = `\u2713 ${cl.owner} (${role})`;
+    dashed = false;
+  }
+  const z = currentZoom();
+  const sx = Number(cl.minX - state.camX) * z;
+  const sy = Number(cl.minY - state.camY) * z;
+  const sw = cl.width * z;
+  const sh = cl.height * z;
+  const w = overlayCanvas.width;
+  const h = overlayCanvas.height;
+  if (sx + sw < -4 || sy + sh < -4 || sx > w + 4 || sy > h + 4) return;
+  const visX0 = Math.max(0, sx);
+  const visY0 = Math.max(0, sy);
+  const visX1 = Math.min(w, sx + sw);
+  const visY1 = Math.min(h, sy + sh);
+  overlayCtx.save();
+  if (visX1 > visX0 && visY1 > visY0) {
+    overlayCtx.fillStyle = fillColor;
+    overlayCtx.fillRect(visX0, visY0, visX1 - visX0, visY1 - visY0);
+  }
+  overlayCtx.lineWidth = 2;
+  if (dashed) {
+    overlayCtx.setLineDash([6, 4]);
+  }
+  overlayCtx.strokeStyle = strokeColor;
+  overlayCtx.strokeRect(sx + 1, sy + 1, Math.max(1, sw - 2), Math.max(1, sh - 2));
+  overlayCtx.setLineDash([]);
+  overlayCtx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const labelW = overlayCtx.measureText(label).width + 10;
+  const badgeVisX0 = Math.max(2, visX0 + 2);
+  const badgeVisX1 = Math.min(w - labelW - 2, visX1 - labelW - 2);
+  const lx = badgeVisX0 <= badgeVisX1 ? badgeVisX0 : Math.max(2, Math.min(w - labelW - 2, sx + 2));
+  const maxLy = Math.max(2, Math.min(h - 17, visY1 - 17));
+  const ly = sy >= 18 ? sy - 17 : Math.max(2, Math.min(maxLy, sy + 2));
+  overlayCtx.fillStyle = "rgba(15, 23, 42, 0.88)";
+  overlayCtx.fillRect(lx, ly, labelW, 15);
+  overlayCtx.fillStyle = "#f8fafc";
+  overlayCtx.fillText(label, lx + 5, ly + 11);
+  overlayCtx.restore();
+}
 function renderOverlay() {
   const w = overlayCanvas.width;
   const h = overlayCanvas.height;
   const z = currentZoom();
   overlayCtx.clearRect(0, 0, w, h);
+  if (optShowClaims.checked && visibleClaims.length > 0) {
+    for (const cl of visibleClaims) {
+      drawClaimBox(cl);
+    }
+  }
   if (state.dragging && state.dragMode === "shape") {
     const toolId = activeShapeToolId();
     if (toolId !== 0) {
       const [ex, ey] = getConstrainedEnd();
       try {
         const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
-        overlayCtx.fillStyle = `rgba(${state.rgb.r}, ${state.rgb.g}, ${state.rgb.b}, 0.72)`;
+        let blocked = false;
+        for (const [px, py] of pts) {
+          if (findBlockingClaimForPoint(visibleClaims, px, py, state.username)) {
+            blocked = true;
+            break;
+          }
+        }
+        overlayCtx.fillStyle = blocked ? "rgba(239, 68, 68, 0.72)" : `rgba(${state.rgb.r}, ${state.rgb.g}, ${state.rgb.b}, 0.72)`;
         for (const [px, py] of pts) {
           const sx = Number(px - state.camX) * z;
           const sy = Number(py - state.camY) * z;
@@ -1742,8 +1960,24 @@ function renderOverlay() {
     overlayCtx.globalAlpha = 0.72;
     overlayCtx.drawImage(clipboardPreviewCanvas, sx, sy, sw, sh);
     overlayCtx.restore();
-    const hint = state.dragMode === "paste-position" ? `Release to stamp ${clipboard.w}\xD7${clipboard.h}` : `Stamp ${clipboard.w}\xD7${clipboard.h}`;
-    drawMarqueeBox(ox, oy, clipboard.w, clipboard.h, "#22c55e", "rgba(34, 197, 94, 0.08)", hint);
+    const blocker = findBlockingClaimForRect(
+      visibleClaims,
+      ox,
+      oy,
+      ox + BigInt(clipboard.w - 1),
+      oy + BigInt(clipboard.h - 1),
+      state.username
+    );
+    const hint = blocker ? `Overlaps ${blocker.owner}'s claim` : state.dragMode === "paste-position" ? `Release to stamp ${clipboard.w}\xD7${clipboard.h}` : `Stamp ${clipboard.w}\xD7${clipboard.h}`;
+    drawMarqueeBox(
+      ox,
+      oy,
+      clipboard.w,
+      clipboard.h,
+      blocker ? "#ef4444" : "#22c55e",
+      blocker ? "rgba(239, 68, 68, 0.12)" : "rgba(34, 197, 94, 0.08)",
+      hint
+    );
   } else {
     if (state.selection !== null) {
       drawMarqueeBox(
@@ -1860,6 +2094,8 @@ function connectWS() {
           if (pendingHelloName === null || msg.username === pendingHelloName || msg.username !== `Artist-${msg.clientId}`) {
             state.username = msg.username;
             usernameLabel.textContent = msg.username;
+            void fetchMyClaims();
+            scheduleRender();
             if (msg.username === pendingHelloName) {
               pendingHelloName = null;
             }
@@ -1869,7 +2105,7 @@ function connectWS() {
       case OP.CHUNK_PNG:
         if ("png" in msg) {
           const entry = getOrCreateChunk(msg.cx, msg.cy);
-          if (msg.version <= entry.version) break;
+          if (msg.version < entry.version) break;
           entry.version = msg.version;
           try {
             const copy = new Uint8Array(msg.png.byteLength);
@@ -1898,7 +2134,7 @@ function connectWS() {
             scheduleRender();
             break;
           }
-          if (msg.version <= entry.version) break;
+          if (msg.version < entry.version) break;
           entry.version = msg.version;
           const imgData = entry.ctx.createImageData(CHUNK_SIZE, CHUNK_SIZE);
           imgData.data.fill(255);
@@ -1970,6 +2206,10 @@ function connectWS() {
           }
         }
         break;
+      case OP.CLAIMS_CHANGED:
+        void fetchVisibleClaims();
+        void fetchMyClaims();
+        break;
       case OP.ERROR:
         if ("message" in msg) showToast(msg.message);
         break;
@@ -1991,12 +2231,16 @@ function sendViewportNow() {
     clearTimeout(viewportSendTimer);
     viewportSendTimer = null;
   }
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    scheduleVisibleClaimsFetch();
+    return;
+  }
   state.syncedCamX = state.camX;
   state.syncedCamY = state.camY;
   state.syncedViewW = state.viewW;
   state.syncedViewH = state.viewH;
   ws.send(encodeViewport(state.camX, state.camY, state.viewW, state.viewH));
+  scheduleVisibleClaimsFetch();
 }
 function scheduleViewportSync() {
   if (viewportSendTimer !== null) return;
@@ -2048,22 +2292,45 @@ function flushPendingStroke(keepLastAnchor = false) {
     }
   }
 }
+function notifyClaimBlocked(owner) {
+  const now = performance.now();
+  if (now - lastClaimBlockedAt < 1200) return;
+  lastClaimBlockedAt = now;
+  showToast(`Area is protected by ${owner}'s claim`);
+}
+function findBlockingForPoints(pts) {
+  if (visibleClaims.length === 0) return null;
+  for (const [px, py] of pts) {
+    const blocker = findBlockingClaimForPoint(visibleClaims, px, py, state.username);
+    if (blocker) return blocker;
+  }
+  return null;
+}
 function stampStrokeLocal(pts, size, color) {
   const pixels = rasterizeStroke(pts, size);
+  const blocker = findBlockingForPoints(pixels);
+  if (blocker) {
+    notifyClaimBlocked(blocker.owner);
+    return false;
+  }
   for (const [px, py] of pixels) {
     setPixelInChunk(px, py, color.r, color.g, color.b);
   }
   scheduleRender();
+  return true;
 }
 function beginBrushStroke(wx, wy, color) {
   flushPendingStroke(false);
-  stampStrokeLocal([[wx, wy]], state.brushSize, color);
+  if (!stampStrokeLocal([[wx, wy]], state.brushSize, color)) return;
   pendingStroke = { size: state.brushSize, r: color.r, g: color.g, b: color.b, pts: [[wx, wy]] };
   scheduleStrokeFlush();
 }
 function extendBrushStroke(x0, y0, x1, y1, color) {
   if (x0 === x1 && y0 === y1) return;
-  stampStrokeLocal([[x0, y0], [x1, y1]], state.brushSize, color);
+  if (!stampStrokeLocal([[x0, y0], [x1, y1]], state.brushSize, color)) {
+    flushPendingStroke(false);
+    return;
+  }
   if (!pendingStroke || pendingStroke.size !== state.brushSize || pendingStroke.r !== color.r || pendingStroke.g !== color.g || pendingStroke.b !== color.b) {
     flushPendingStroke(false);
     pendingStroke = { size: state.brushSize, r: color.r, g: color.g, b: color.b, pts: [[x0, y0], [x1, y1]] };
@@ -2254,6 +2521,12 @@ function finishPointerDrag(e, cancelled = false) {
     if (toolId !== 0 && !cancelled) {
       try {
         const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
+        const blocker = findBlockingForPoints(pts);
+        if (blocker) {
+          notifyClaimBlocked(blocker.owner);
+          scheduleRender();
+          return;
+        }
         for (const [px, py] of pts) {
           setPixelInChunk(px, py, state.rgb.r, state.rgb.g, state.rgb.b);
         }
@@ -2294,6 +2567,15 @@ function finishPointerDrag(e, cancelled = false) {
       scheduleRender();
       return;
     }
+    if (state.afterSelectAction === "claim") {
+      state.afterSelectAction = "";
+      state.selection = sel;
+      updateClipboardUI();
+      openClaimsModal();
+      selectTool("pencil");
+      scheduleRender();
+      return;
+    }
     if (sel.w === 1 && sel.h === 1 && state.hadSelectionBeforeDrag) {
       state.selection = null;
       updateClipboardUI();
@@ -2301,7 +2583,7 @@ function finishPointerDrag(e, cancelled = false) {
     } else {
       state.selection = sel;
       updateClipboardUI();
-      showToast(`Selected ${sel.w}\xD7${sel.h} \u2014 click Copy, Cut, Export, or Overlay`);
+      showToast(`Selected ${sel.w}\xD7${sel.h} \u2014 click Copy, Cut, Export, Overlay, or Claim`);
     }
     scheduleRender();
   }
@@ -2432,6 +2714,11 @@ function eraseSelection() {
   }
   const x1 = sel.x + BigInt(sel.w - 1);
   const y1 = sel.y + BigInt(sel.h - 1);
+  const blocker = findBlockingClaimForRect(visibleClaims, sel.x, sel.y, x1, y1, state.username);
+  if (blocker) {
+    notifyClaimBlocked(blocker.owner);
+    return false;
+  }
   fillWorldRectLocal(sel, "#ffffff");
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(encodeShape(TOOL.RECT_FILLED, sel.x, sel.y, x1, y1, 255, 255, 255, 1));
@@ -2454,6 +2741,18 @@ function cutSelection() {
   const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
   if (!rectWithinBounds(sel, bounds)) {
     showToast("Move selection into view before cutting");
+    return;
+  }
+  const blocker = findBlockingClaimForRect(
+    visibleClaims,
+    sel.x,
+    sel.y,
+    sel.x + BigInt(sel.w - 1),
+    sel.y + BigInt(sel.h - 1),
+    state.username
+  );
+  if (blocker) {
+    notifyClaimBlocked(blocker.owner);
     return;
   }
   if (!copySelection(true)) return;
@@ -2511,6 +2810,20 @@ function stampClipboardAt(wx, wy) {
     return;
   }
   for (const batch of res.batches) {
+    for (const p of batch.pixels) {
+      const blocker = findBlockingClaimForPoint(
+        visibleClaims,
+        batch.baseX + BigInt(p.dx),
+        batch.baseY + BigInt(p.dy),
+        state.username
+      );
+      if (blocker) {
+        notifyClaimBlocked(blocker.owner);
+        return;
+      }
+    }
+  }
+  for (const batch of res.batches) {
     applyPixelBatchLocal(batch.baseX, batch.baseY, batch.pixels);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(encodePixelBatch(batch.baseX, batch.baseY, batch.pixels));
@@ -2538,6 +2851,9 @@ onToolbarAction(btnSelExport, () => {
 });
 onToolbarAction(btnSelOverlay, () => {
   openOverlayFromSelection();
+});
+onToolbarAction(btnSelClaim, () => {
+  openClaimsModal();
 });
 onToolbarAction(btnSelClear, () => clearSelectionOrPaste());
 onToolbarAction(btnSelPaste, () => {
@@ -2603,6 +2919,10 @@ colorHex.addEventListener("change", () => {
   }
 });
 optGrid.addEventListener("change", () => scheduleRender());
+optShowClaims.addEventListener("change", () => {
+  localStorage.setItem("pixelparty_show_claims", optShowClaims.checked ? "1" : "0");
+  scheduleRender();
+});
 byId("btn-zoom-in").addEventListener("click", () => stepZoom(1));
 byId("btn-zoom-out").addEventListener("click", () => stepZoom(-1));
 function stepZoom(delta) {
@@ -2811,6 +3131,8 @@ userForm.addEventListener("submit", (e) => {
     pendingHelloName = clean;
     ws.send(encodeHello(clean));
   }
+  void fetchMyClaims();
+  scheduleRender();
   userDialog.close("saved");
 });
 async function refreshBookmarks() {
@@ -3264,6 +3586,565 @@ overlayForm.addEventListener("submit", (e) => {
   e.preventDefault();
   refreshOverlayURL();
 });
+function claimHeaders() {
+  return {
+    "X-PixelParty-User": state.username,
+    "Content-Type": "application/json"
+  };
+}
+function scheduleVisibleClaimsFetch() {
+  if (visibleClaimsFetchTimer !== null) clearTimeout(visibleClaimsFetchTimer);
+  visibleClaimsFetchTimer = setTimeout(() => {
+    visibleClaimsFetchTimer = null;
+    void fetchVisibleClaims();
+  }, 150);
+}
+async function fetchVisibleClaims() {
+  try {
+    const b = computeEditBounds(state.camX, state.camY, state.viewW, state.viewH);
+    const res = await fetch(`/api/claims?minX=${b.minX}&minY=${b.minY}&maxX=${b.maxX}&maxY=${b.maxY}`);
+    if (!res.ok) return;
+    const list = await res.json();
+    visibleClaims = list.map(parseClaimDTO);
+    scheduleRender();
+  } catch {
+  }
+}
+async function fetchMyClaims() {
+  try {
+    const res = await fetch(`/api/claims?mine=1`, {
+      headers: { "X-PixelParty-User": state.username }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    ownedClaim = data.owned ? parseClaimDTO(data.owned) : null;
+    collabClaims = (data.collaborating ?? []).map(parseClaimDTO);
+    renderClaimsModal();
+  } catch {
+  }
+}
+function jumpToClaim(cl) {
+  const [cx, cy] = claimCenter(cl);
+  state.activeTag = "";
+  state.bookmarkCenter = null;
+  if (!optShowClaims.checked) {
+    optShowClaims.checked = true;
+    localStorage.setItem("pixelparty_show_claims", "1");
+  }
+  history.replaceState(null, "", `#@${cx},${cy}`);
+  centerCameraOn(cx, cy, true);
+  void fetchVisibleClaims();
+  showToast(`Jumped to ${cl.owner}'s claim (${cl.width}\xD7${cl.height})`);
+}
+function setClaimsError(msg) {
+  if (!msg) {
+    claimsError.hidden = true;
+    claimsError.textContent = "";
+    return;
+  }
+  claimsError.textContent = msg;
+  claimsError.hidden = false;
+}
+async function mutateClaimMember(claimId, username, role) {
+  setClaimsError("");
+  try {
+    const res = await fetch(`/api/claims/${claimId}/members`, {
+      method: "PUT",
+      headers: claimHeaders(),
+      body: JSON.stringify({ username, role })
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setClaimsError(data.error || "Failed to update collaborator");
+      return false;
+    }
+    await Promise.all([fetchMyClaims(), fetchVisibleClaims()]);
+    return true;
+  } catch {
+    setClaimsError("Request failed");
+    return false;
+  }
+}
+async function removeClaimMember(claimId, username) {
+  setClaimsError("");
+  try {
+    const res = await fetch(`/api/claims/${claimId}/members/${encodeURIComponent(username)}`, {
+      method: "DELETE",
+      headers: { "X-PixelParty-User": state.username }
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setClaimsError(data.error || "Failed to remove collaborator");
+      return false;
+    }
+    await Promise.all([fetchMyClaims(), fetchVisibleClaims()]);
+    return true;
+  } catch {
+    setClaimsError("Request failed");
+    return false;
+  }
+}
+function makeRoleBadge(role) {
+  const span = document.createElement("span");
+  span.className = `claim-role-badge role-${role}`;
+  span.textContent = role;
+  return span;
+}
+function renderClaimsModal() {
+  claimDeleteConfirmRow.hidden = true;
+  const vp = viewportClaimBounds(state.camX, state.camY, state.viewW, state.viewH);
+  claimVpPreview.textContent = `(${vp.minX}, ${vp.minY}) \u2192 (${vp.maxX}, ${vp.maxY}) \xB7 ${vp.width}\xD7${vp.height} centered on viewport`;
+  const overlap = findOverlappingOtherClaim(
+    visibleClaims,
+    vp.minX,
+    vp.minY,
+    vp.maxX,
+    vp.maxY,
+    state.username
+  );
+  if (overlap) {
+    claimOverlapWarning.textContent = `Overlaps ${overlap.owner}'s claim \u2014 pan to an unclaimed spot to claim here.`;
+    claimOverlapWarning.hidden = false;
+  } else {
+    claimOverlapWarning.hidden = true;
+    claimOverlapWarning.textContent = "";
+  }
+  if (ownedClaim) {
+    const collabWarn = ownedClaim.members.length > 0 ? ` and remove ${ownedClaim.members.length} collaborator${ownedClaim.members.length === 1 ? "" : "s"}` : "";
+    claimOverwriteWarning.textContent = `Warning: You already own a claim at (${ownedClaim.minX}, ${ownedClaim.minY}) \u2192 (${ownedClaim.maxX}, ${ownedClaim.maxY}). Claiming a new area will overwrite your existing claim and release its protection${collabWarn}.`;
+    claimOverwriteWarning.hidden = false;
+    btnClaimViewport.textContent = `Overwrite Claim Here (${MAX_CLAIM_W}\xD7${MAX_CLAIM_H})`;
+    btnClaimCreate.textContent = "Overwrite with Selection";
+    if (pendingClaimAction) {
+      claimOverwriteConfirmText.textContent = `Overwrite your claim at (${ownedClaim.minX}, ${ownedClaim.minY}) \u2192 (${ownedClaim.maxX}, ${ownedClaim.maxY}) with (${pendingClaimAction.minX}, ${pendingClaimAction.minY}) \u2192 (${pendingClaimAction.maxX}, ${pendingClaimAction.maxY})?`;
+      claimOverwriteConfirmRow.hidden = false;
+    } else {
+      claimOverwriteConfirmRow.hidden = true;
+      claimOverwriteConfirmText.textContent = "";
+    }
+  } else {
+    pendingClaimAction = null;
+    claimOverwriteWarning.hidden = true;
+    claimOverwriteWarning.textContent = "";
+    claimOverwriteConfirmRow.hidden = true;
+    claimOverwriteConfirmText.textContent = "";
+    btnClaimViewport.textContent = `Claim Here (${MAX_CLAIM_W}\xD7${MAX_CLAIM_H})`;
+    btnClaimCreate.textContent = "Claim Selection";
+  }
+  const sel = state.selection;
+  if (!sel) {
+    claimSelPreview.textContent = "Drag a rectangle on the canvas with Select (S) first.";
+    btnClaimCreate.disabled = true;
+  } else {
+    const maxX = sel.x + BigInt(sel.w - 1);
+    const maxY = sel.y + BigInt(sel.h - 1);
+    const tooBig = sel.w > MAX_CLAIM_W || sel.h > MAX_CLAIM_H;
+    claimSelPreview.textContent = tooBig ? `Selected ${sel.w}\xD7${sel.h} exceeds ${MAX_CLAIM_W}\xD7${MAX_CLAIM_H} maximum.` : `Ready to claim ${sel.w}\xD7${sel.h} at (${sel.x}, ${sel.y}) \u2192 (${maxX}, ${maxY})`;
+    btnClaimCreate.disabled = tooBig;
+  }
+  if (ownedClaim) {
+    myClaimOwned.hidden = false;
+    myClaimSize.textContent = `${ownedClaim.width}\xD7${ownedClaim.height} px`;
+    myClaimBounds.textContent = `(${ownedClaim.minX}, ${ownedClaim.minY}) \u2192 (${ownedClaim.maxX}, ${ownedClaim.maxY})`;
+    claimMembersList.textContent = "";
+    if (ownedClaim.members.length === 0) {
+      const li = document.createElement("li");
+      li.className = "hint";
+      li.textContent = "No collaborators added yet.";
+      claimMembersList.appendChild(li);
+    } else {
+      for (const m of ownedClaim.members) {
+        const li = document.createElement("li");
+        li.className = "claim-member-row";
+        const row = document.createElement("div");
+        row.className = "claim-member-row-inline";
+        const info = document.createElement("span");
+        info.className = "claim-member-info";
+        const nameEl = document.createElement("strong");
+        nameEl.textContent = m.username;
+        info.append(nameEl, makeRoleBadge(m.role));
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "ghost-btn";
+        rmBtn.textContent = "Remove";
+        rmBtn.setAttribute("aria-label", `Remove ${m.username} from claim`);
+        const cid = ownedClaim.id;
+        rmBtn.addEventListener("click", () => {
+          void removeClaimMember(cid, m.username);
+        });
+        row.append(info, rmBtn);
+        li.appendChild(row);
+        claimMembersList.appendChild(li);
+      }
+    }
+  } else {
+    myClaimOwned.hidden = true;
+  }
+  collabClaimsList.textContent = "";
+  if (collabClaims.length === 0) {
+    collabClaimsSection.hidden = true;
+  } else {
+    collabClaimsSection.hidden = false;
+    for (const cl of collabClaims) {
+      const myRole = claimRoleForUser(cl, state.username);
+      const li = document.createElement("li");
+      li.className = "collab-claim-item";
+      const top = document.createElement("div");
+      top.className = "claim-member-row-inline";
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "claim-member-info";
+      const ownerStrong = document.createElement("strong");
+      ownerStrong.textContent = cl.owner;
+      const sizeHint = document.createElement("span");
+      sizeHint.className = "hint mono-readout";
+      sizeHint.textContent = `${cl.width}\xD7${cl.height}`;
+      titleSpan.append(ownerStrong, makeRoleBadge(myRole), sizeHint);
+      const btns = document.createElement("div");
+      btns.className = "claim-actions-row";
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "ghost-btn";
+      jumpBtn.textContent = "Jump";
+      jumpBtn.setAttribute("aria-label", `Jump to ${cl.owner}'s claim`);
+      jumpBtn.addEventListener("click", () => {
+        claimsDialog.close();
+        jumpToClaim(cl);
+      });
+      const leaveBtn = document.createElement("button");
+      leaveBtn.type = "button";
+      leaveBtn.className = "danger-btn";
+      leaveBtn.textContent = "Leave";
+      leaveBtn.setAttribute("aria-label", `Leave ${cl.owner}'s claim`);
+      leaveBtn.addEventListener("click", () => {
+        void removeClaimMember(cl.id, state.username);
+      });
+      btns.append(jumpBtn, leaveBtn);
+      top.append(titleSpan, btns);
+      li.appendChild(top);
+      if (myRole === "admin") {
+        const subForm = document.createElement("form");
+        subForm.className = "chat-form";
+        const subInput = document.createElement("input");
+        subInput.type = "text";
+        subInput.maxLength = 24;
+        subInput.required = true;
+        subInput.placeholder = "Add editor username...";
+        subInput.setAttribute("aria-label", `Add editor to ${cl.owner}'s claim`);
+        const subBtn = document.createElement("button");
+        subBtn.type = "submit";
+        subBtn.className = "ghost-btn";
+        subBtn.textContent = "Add Editor";
+        subForm.append(subInput, subBtn);
+        subForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const u = subInput.value.trim();
+          if (!u) return;
+          void mutateClaimMember(cl.id, u, "editor").then((ok) => {
+            if (ok) {
+              subInput.value = "";
+              showToast(`Granted editor on ${cl.owner}'s claim`);
+            }
+          });
+        });
+        li.appendChild(subForm);
+        const editors = cl.members.filter((m) => m.role === "editor");
+        for (const ed of editors) {
+          const erow = document.createElement("div");
+          erow.className = "claim-member-row-inline";
+          const einfo = document.createElement("span");
+          einfo.className = "claim-member-info";
+          einfo.textContent = ed.username;
+          einfo.appendChild(makeRoleBadge(ed.role));
+          const erm = document.createElement("button");
+          erm.type = "button";
+          erm.className = "ghost-btn";
+          erm.textContent = "Remove";
+          erm.setAttribute("aria-label", `Remove editor ${ed.username} from ${cl.owner}'s claim`);
+          erm.addEventListener("click", () => {
+            void removeClaimMember(cl.id, ed.username);
+          });
+          erow.append(einfo, erm);
+          li.appendChild(erow);
+        }
+      }
+      collabClaimsList.appendChild(li);
+    }
+  }
+}
+function prepareClaimsModal() {
+  pendingClaimAction = null;
+  setClaimsError("");
+  renderClaimsModal();
+  void fetchMyClaims();
+}
+function openClaimsModal() {
+  prepareClaimsModal();
+  claimsDialog.showModal();
+}
+byId("btn-claims-open").addEventListener("click", prepareClaimsModal);
+byId("btn-claims-manage").addEventListener("click", prepareClaimsModal);
+claimsDialog.addEventListener("close", () => {
+  pendingClaimAction = null;
+});
+btnClaimSelect.addEventListener("click", () => {
+  state.afterSelectAction = "claim";
+  claimsDialog.close("select");
+  selectTool("select");
+  showToast(`Drag up to ${MAX_CLAIM_W}\xD7${MAX_CLAIM_H} to claim`);
+});
+function requestCreateClaim(minX, minY, maxX, maxY, clearSel) {
+  setClaimsError("");
+  if (ownedClaim !== null) {
+    pendingClaimAction = { minX, minY, maxX, maxY, clearSel };
+    renderClaimsModal();
+    btnClaimOverwriteConfirm.focus();
+    return;
+  }
+  void submitCreateClaim(minX, minY, maxX, maxY, clearSel, false);
+}
+async function submitCreateClaim(minX, minY, maxX, maxY, clearSel, replace) {
+  setClaimsError("");
+  btnClaimViewport.disabled = true;
+  btnClaimCreate.disabled = true;
+  btnClaimOverwriteConfirm.disabled = true;
+  try {
+    const res = await fetch("/api/claims", {
+      method: "POST",
+      headers: claimHeaders(),
+      body: JSON.stringify({
+        minX: minX.toString(),
+        minY: minY.toString(),
+        maxX: maxX.toString(),
+        maxY: maxY.toString(),
+        replace
+      })
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const msg = data.error || "Failed to create claim";
+      if (!replace && res.status === 409) {
+        await fetchMyClaims();
+        if (ownedClaim !== null && /already owns?/i.test(msg)) {
+          pendingClaimAction = { minX, minY, maxX, maxY, clearSel };
+          btnClaimOverwriteConfirm.focus();
+          return;
+        }
+      }
+      setClaimsError(msg);
+      return;
+    }
+    pendingClaimAction = null;
+    if (clearSel) {
+      state.selection = null;
+      updateClipboardUI();
+    }
+    await Promise.all([fetchMyClaims(), fetchVisibleClaims()]);
+    showToast(replace ? "Claim overwritten" : "Claim created");
+  } catch {
+    setClaimsError("Create claim request failed");
+  } finally {
+    btnClaimViewport.disabled = false;
+    btnClaimOverwriteConfirm.disabled = false;
+    renderClaimsModal();
+  }
+}
+btnClaimViewport.addEventListener("click", () => {
+  const vp = viewportClaimBounds(state.camX, state.camY, state.viewW, state.viewH);
+  requestCreateClaim(vp.minX, vp.minY, vp.maxX, vp.maxY, false);
+});
+btnClaimCreate.addEventListener("click", () => {
+  const sel = state.selection;
+  if (!sel) return;
+  requestCreateClaim(
+    sel.x,
+    sel.y,
+    sel.x + BigInt(sel.w - 1),
+    sel.y + BigInt(sel.h - 1),
+    true
+  );
+});
+btnClaimOverwriteConfirm.addEventListener("click", () => {
+  if (!pendingClaimAction) return;
+  const p = pendingClaimAction;
+  void submitCreateClaim(p.minX, p.minY, p.maxX, p.maxY, p.clearSel, true);
+});
+btnClaimOverwriteCancel.addEventListener("click", () => {
+  pendingClaimAction = null;
+  renderClaimsModal();
+});
+btnClaimJump.addEventListener("click", () => {
+  if (!ownedClaim) return;
+  claimsDialog.close();
+  jumpToClaim(ownedClaim);
+});
+btnClaimDelete.addEventListener("click", () => {
+  claimDeleteConfirmRow.hidden = false;
+});
+btnClaimDeleteCancel.addEventListener("click", () => {
+  claimDeleteConfirmRow.hidden = true;
+});
+btnClaimDeleteConfirm.addEventListener("click", async () => {
+  if (!ownedClaim) return;
+  setClaimsError("");
+  try {
+    const res = await fetch(`/api/claims/${ownedClaim.id}`, {
+      method: "DELETE",
+      headers: { "X-PixelParty-User": state.username }
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setClaimsError(data.error || "Failed to remove claim");
+      return;
+    }
+    await Promise.all([fetchMyClaims(), fetchVisibleClaims()]);
+    showToast("Claim removed");
+  } catch {
+    setClaimsError("Remove claim request failed");
+  }
+});
+claimMemberForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!ownedClaim) return;
+  const target = inputClaimMember.value.trim();
+  if (!target) return;
+  const ok = await mutateClaimMember(ownedClaim.id, target, inputClaimRole.value);
+  if (ok) {
+    inputClaimMember.value = "";
+    showToast(`Granted ${inputClaimRole.value} to ${target}`);
+  }
+});
+var searchDebounceTimer = null;
+var searchStatusTimer = null;
+var searchSeq = 0;
+var searchResults = [];
+var activeSearchIdx = -1;
+function closeClaimSearch() {
+  claimSearchResults.hidden = true;
+  claimSearchInput.setAttribute("aria-expanded", "false");
+  claimSearchInput.removeAttribute("aria-activedescendant");
+  activeSearchIdx = -1;
+}
+function setActiveSearchOption(idx) {
+  const options = claimSearchResults.querySelectorAll('li[role="option"]');
+  if (options.length === 0) {
+    activeSearchIdx = -1;
+    claimSearchInput.removeAttribute("aria-activedescendant");
+    return;
+  }
+  activeSearchIdx = Math.max(0, Math.min(options.length - 1, idx));
+  options.forEach((opt, i) => {
+    const selected = i === activeSearchIdx;
+    opt.setAttribute("aria-selected", selected ? "true" : "false");
+    if (selected) {
+      claimSearchInput.setAttribute("aria-activedescendant", opt.id);
+      opt.scrollIntoView({ block: "nearest" });
+    }
+  });
+}
+function renderClaimSearchList() {
+  claimSearchResults.textContent = "";
+  if (searchResults.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "hint";
+    empty.textContent = "No matching claims";
+    claimSearchResults.appendChild(empty);
+    claimSearchResults.hidden = false;
+    claimSearchInput.setAttribute("aria-expanded", "true");
+    claimSearchInput.removeAttribute("aria-activedescendant");
+    activeSearchIdx = -1;
+    return;
+  }
+  searchResults.forEach((cl, i) => {
+    const li = document.createElement("li");
+    li.id = `claim-opt-${i}`;
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", i === 0 ? "true" : "false");
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = cl.owner;
+    const meta = document.createElement("span");
+    meta.className = "typeahead-opt-meta";
+    const [cx, cy] = claimCenter(cl);
+    meta.textContent = `${cl.width}\xD7${cl.height} (${cx}, ${cy})`;
+    li.append(nameEl, meta);
+    li.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      jumpToClaim(cl);
+      closeClaimSearch();
+    });
+    claimSearchResults.appendChild(li);
+  });
+  claimSearchResults.hidden = false;
+  claimSearchInput.setAttribute("aria-expanded", "true");
+  setActiveSearchOption(0);
+}
+async function runClaimSearch(query) {
+  const seq = ++searchSeq;
+  try {
+    const res = await fetch(`/api/claims/search?q=${encodeURIComponent(query)}&limit=8`);
+    if (!res.ok || seq !== searchSeq) return;
+    const list = await res.json();
+    searchResults = list.map(parseClaimDTO);
+    renderClaimSearchList();
+    if (searchStatusTimer !== null) clearTimeout(searchStatusTimer);
+    searchStatusTimer = setTimeout(() => {
+      claimSearchStatus.textContent = searchResults.length === 0 ? "No matching claims" : `${searchResults.length} matching claims`;
+    }, 300);
+  } catch {
+  }
+}
+claimSearchInput.addEventListener("input", () => {
+  if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+  const q = claimSearchInput.value.trim();
+  searchDebounceTimer = setTimeout(() => {
+    void runClaimSearch(q);
+  }, 120);
+});
+claimSearchInput.addEventListener("focus", () => {
+  if (claimSearchResults.hidden) {
+    void runClaimSearch(claimSearchInput.value.trim());
+  }
+});
+claimSearchInput.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") {
+    if (searchResults.length > 0) {
+      e.preventDefault();
+      setActiveSearchOption((activeSearchIdx + 1) % searchResults.length);
+    }
+    return;
+  }
+  if (e.key === "ArrowUp") {
+    if (searchResults.length > 0) {
+      e.preventDefault();
+      setActiveSearchOption((activeSearchIdx - 1 + searchResults.length) % searchResults.length);
+    }
+    return;
+  }
+  if (e.key === "Escape") {
+    if (!claimSearchResults.hidden) {
+      e.preventDefault();
+      closeClaimSearch();
+    }
+    return;
+  }
+  if (e.key === "Enter") {
+    e.preventDefault();
+    if (e.isComposing || e.keyCode === 229) {
+      return;
+    }
+    const picked = searchResults[activeSearchIdx >= 0 ? activeSearchIdx : 0];
+    if (picked) {
+      jumpToClaim(picked);
+      closeClaimSearch();
+    }
+  }
+});
+document.addEventListener("click", (e) => {
+  if (!(e.target instanceof Element)) return;
+  if (!e.target.closest(".claims-panel")) {
+    closeClaimSearch();
+  }
+});
+optShowClaims.checked = localStorage.getItem("pixelparty_show_claims") !== "0";
 initDialogFallbacks();
 initCopyCommandHandler();
 initToolbarRovingFallback(clipboardToolbar);
@@ -3272,6 +4153,7 @@ selectTool("pencil");
 updateClipboardUI();
 populateExportViewport();
 populateOverlayFromViewport();
+void fetchMyClaims();
 var ro = new ResizeObserver(() => updateViewportDimensions());
 ro.observe(stageFrame);
 updateViewportDimensions();

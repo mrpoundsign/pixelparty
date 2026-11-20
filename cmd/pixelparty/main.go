@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/hub"
 	"github.com/mrpoundsign/pixelparty/internal/server"
 	"github.com/mrpoundsign/pixelparty/internal/store"
@@ -42,8 +43,14 @@ func main() {
 		}
 	}()
 
+	cm, err := claims.New(ctx, st)
+	if err != nil {
+		log.Fatalf("load claims: %v", err)
+	}
+
 	w := world.New(st, *maxChunks, 3*time.Second)
 	h := hub.New(w, st)
+	h.SetClaims(cm)
 
 	var staticFS fs.FS = web.StaticFS()
 	if *webDir != "" {
@@ -52,7 +59,7 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
-		Handler:           server.New(w, h, st, staticFS),
+		Handler:           server.New(w, h, st, cm, staticFS),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

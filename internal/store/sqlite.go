@@ -41,7 +41,66 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 	visits       INTEGER NOT NULL DEFAULT 1,
 	last_visited INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS claims (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	owner_key   TEXT NOT NULL UNIQUE,
+	owner_name  TEXT NOT NULL,
+	min_x       INTEGER NOT NULL,
+	min_y       INTEGER NOT NULL,
+	max_x       INTEGER NOT NULL,
+	max_y       INTEGER NOT NULL,
+	created_at  INTEGER NOT NULL,
+	updated_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_claims_bounds ON claims (min_x, max_x, min_y, max_y);
+
+CREATE TABLE IF NOT EXISTS claim_members (
+	claim_id    INTEGER NOT NULL,
+	user_key    TEXT NOT NULL,
+	username    TEXT NOT NULL,
+	role        TEXT NOT NULL CHECK (role IN ('admin', 'editor')),
+	added_by    TEXT NOT NULL,
+	created_at  INTEGER NOT NULL,
+	PRIMARY KEY (claim_id, user_key),
+	FOREIGN KEY (claim_id) REFERENCES claims(id) ON DELETE CASCADE
+) WITHOUT ROWID;
 `
+
+var (
+	ErrAlreadyHasClaim = errors.New("user already owns an active claim")
+	ErrClaimNotFound   = errors.New("claim not found")
+)
+
+type OverlapError struct {
+	Owner string
+}
+
+func (e *OverlapError) Error() string {
+	return fmt.Sprintf("area overlaps existing claim owned by %s", e.Owner)
+}
+
+type ClaimRecord struct {
+	ID        int64
+	OwnerKey  string
+	OwnerName string
+	MinX      int64
+	MinY      int64
+	MaxX      int64
+	MaxY      int64
+	CreatedAt int64
+	UpdatedAt int64
+}
+
+type ClaimMemberRecord struct {
+	ClaimID   int64
+	UserKey   string
+	Username  string
+	Role      string
+	AddedBy   string
+	CreatedAt int64
+}
 
 type ChunkRecord struct {
 	CX        int64
@@ -90,6 +149,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		"PRAGMA foreign_keys = ON;",
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 5000;",
@@ -368,4 +428,190 @@ func (s *Store) ListBookmarks(ctx context.Context, limit int) ([]Bookmark, error
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListAllClaims(ctx context.Context) ([]ClaimRecord, []ClaimMemberRecord, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, owner_key, owner_name, min_x, min_y, max_x, max_y, created_at, updated_at
+		 FROM claims ORDER BY id ASC`,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	var claimsOut []ClaimRecord
+	for rows.Next() {
+		var r ClaimRecord
+		if err := rows.Scan(&r.ID, &r.OwnerKey, &r.OwnerName, &r.MinX, &r.MinY, &r.MaxX, &r.MaxY, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		claimsOut = append(claimsOut, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err
+	}
+	_ = rows.Close()
+
+	mrows, err := s.db.QueryContext(
+		ctx,
+		`SELECT claim_id, user_key, username, role, added_by, created_at
+		 FROM claim_members ORDER BY claim_id ASC, created_at ASC, user_key ASC`,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+
+	var membersOut []ClaimMemberRecord
+	for mrows.Next() {
+		var m ClaimMemberRecord
+		if err := mrows.Scan(&m.ClaimID, &m.UserKey, &m.Username, &m.Role, &m.AddedBy, &m.CreatedAt); err != nil {
+			return nil, nil, err
+		}
+		membersOut = append(membersOut, m)
+	}
+	return claimsOut, membersOut, mrows.Err()
+}
+
+func (s *Store) CreateClaim(ctx context.Context, rec ClaimRecord) (ClaimRecord, error) {
+	return s.createClaim(ctx, rec, false)
+}
+
+func (s *Store) ReplaceClaim(ctx context.Context, rec ClaimRecord) (ClaimRecord, error) {
+	return s.createClaim(ctx, rec, true)
+}
+
+func (s *Store) createClaim(ctx context.Context, rec ClaimRecord, replace bool) (ClaimRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ClaimRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID int64
+	var hasExisting bool
+	err = tx.QueryRowContext(ctx, `SELECT id FROM claims WHERE owner_key = ? LIMIT 1`, rec.OwnerKey).Scan(&existingID)
+	if err == nil {
+		if !replace {
+			return ClaimRecord{}, ErrAlreadyHasClaim
+		}
+		hasExisting = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return ClaimRecord{}, err
+	}
+
+	// Verify there is no overlap with another artist's claim before deleting an existing claim.
+	var existingOwner string
+	if replace {
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT owner_name FROM claims WHERE owner_key != ? AND min_x <= ? AND max_x >= ? AND min_y <= ? AND max_y >= ? LIMIT 1`,
+			rec.OwnerKey, rec.MaxX, rec.MinX, rec.MaxY, rec.MinY,
+		).Scan(&existingOwner)
+	} else {
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT owner_name FROM claims WHERE min_x <= ? AND max_x >= ? AND min_y <= ? AND max_y >= ? LIMIT 1`,
+			rec.MaxX, rec.MinX, rec.MaxY, rec.MinY,
+		).Scan(&existingOwner)
+	}
+	if err == nil {
+		return ClaimRecord{}, &OverlapError{Owner: existingOwner}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return ClaimRecord{}, err
+	}
+
+	if hasExisting {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM claim_members WHERE claim_id = ?`, existingID); err != nil {
+			return ClaimRecord{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM claims WHERE id = ?`, existingID); err != nil {
+			return ClaimRecord{}, err
+		}
+	}
+
+	now := time.Now().Unix()
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = now
+	}
+	if rec.UpdatedAt == 0 {
+		rec.UpdatedAt = rec.CreatedAt
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO claims (owner_key, owner_name, min_x, min_y, max_x, max_y, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.OwnerKey, rec.OwnerName, rec.MinX, rec.MinY, rec.MaxX, rec.MaxY, rec.CreatedAt, rec.UpdatedAt,
+	)
+	if err != nil {
+		return ClaimRecord{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return ClaimRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ClaimRecord{}, err
+	}
+	rec.ID = id
+	return rec, nil
+}
+
+func (s *Store) DeleteClaim(ctx context.Context, id int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM claim_members WHERE claim_id = ?`, id); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM claims WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrClaimNotFound
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpsertClaimMember(ctx context.Context, m ClaimMemberRecord) error {
+	now := time.Now().Unix()
+	createdAt := m.CreatedAt
+	if createdAt == 0 {
+		createdAt = now
+	}
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO claim_members (claim_id, user_key, username, role, added_by, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(claim_id, user_key) DO UPDATE SET
+			username = excluded.username,
+			role     = excluded.role,
+			added_by = excluded.added_by`,
+		m.ClaimID, m.UserKey, m.Username, m.Role, m.AddedBy, createdAt,
+	)
+	return err
+}
+
+func (s *Store) DeleteClaimMember(ctx context.Context, claimID int64, userKey string) (bool, error) {
+	res, err := s.db.ExecContext(
+		ctx,
+		`DELETE FROM claim_members WHERE claim_id = ? AND user_key = ?`,
+		claimID, userKey,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

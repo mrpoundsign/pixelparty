@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/protocol"
 	"github.com/mrpoundsign/pixelparty/internal/raster"
@@ -127,6 +128,7 @@ func (c *Client) enqueue(frame []byte, fallbackChunks []coord.ChunkKey) {
 type Hub struct {
 	world  *world.World
 	store  *store.Store
+	claims atomic.Pointer[claims.Manager]
 	nextID atomic.Uint32
 
 	mu         sync.RWMutex
@@ -142,6 +144,27 @@ func New(w *world.World, st *store.Store) *Hub {
 		clients:    make(map[*Client]struct{}),
 		chunkSubs:  make(map[coord.ChunkKey]map[*Client]struct{}),
 		regionSubs: make(map[coord.RegionKey]map[*Client]struct{}),
+	}
+}
+
+func (h *Hub) SetClaims(cm *claims.Manager) {
+	h.claims.Store(cm)
+}
+
+func (h *Hub) BroadcastClaimsChanged() {
+	frame := protocol.EncodeClaimsChanged()
+	h.mu.RLock()
+	targets := make([]*Client, 0, len(h.clients))
+	for cl := range h.clients {
+		if cl.readOnly {
+			continue
+		}
+		targets = append(targets, cl)
+	}
+	h.mu.RUnlock()
+
+	for _, cl := range targets {
+		cl.enqueue(frame, nil)
 	}
 }
 
@@ -707,6 +730,41 @@ func pointNearViewport(x, y, camX, camY int64, vw, vh uint16) bool {
 	return x >= minX && x <= maxX && y >= minY && y <= maxY
 }
 
+func (c *Client) resyncPixelOps(ops []world.PixelOp) {
+	if len(ops) == 0 {
+		return
+	}
+	seen := make(map[coord.ChunkKey]struct{})
+	c.resyncMu.Lock()
+	for _, op := range ops {
+		ck := coord.ChunkKey{CX: coord.ChunkOf(op.X), CY: coord.ChunkOf(op.Y)}
+		if _, ok := seen[ck]; ok {
+			continue
+		}
+		seen[ck] = struct{}{}
+		c.resyncChunks[ck] = struct{}{}
+	}
+	c.resyncMu.Unlock()
+
+	select {
+	case c.resyncNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) enforceClaims(username string, ops []world.PixelOp) bool {
+	cm := c.hub.claims.Load()
+	if cm == nil {
+		return true
+	}
+	if owner, blocked := cm.CheckBlocked(username, ops); blocked {
+		c.sendError("Area is protected by " + owner + "'s claim")
+		c.resyncPixelOps(ops)
+		return false
+	}
+	return true
+}
+
 func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
 	if !c.drawBucket.allow(1) {
 		c.sendError("drawing rate limit exceeded")
@@ -719,7 +777,7 @@ func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
 		return
 	}
 
-	ok, camX, camY, vw, vh, _, _ := c.viewportCopy()
+	ok, camX, camY, vw, vh, _, username := c.viewportCopy()
 	if !ok {
 		c.sendError("viewport required before drawing")
 		return
@@ -734,6 +792,10 @@ func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
 			return
 		}
 		ops[i] = world.PixelOp{X: px, Y: py, R: p.R, G: p.G, B: p.B}
+	}
+
+	if !c.enforceClaims(username, ops) {
+		return
 	}
 
 	touched, err := c.hub.world.ApplyPixels(ctx, ops)
@@ -761,7 +823,7 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 		return
 	}
 
-	ok, camX, camY, vw, vh, _, _ := c.viewportCopy()
+	ok, camX, camY, vw, vh, _, username := c.viewportCopy()
 	if !ok {
 		c.sendError("viewport required before drawing")
 		return
@@ -789,6 +851,10 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 		ops[i] = world.PixelOp{X: pt.X, Y: pt.Y, R: msg.R, G: msg.G, B: msg.B}
 	}
 
+	if !c.enforceClaims(username, ops) {
+		return
+	}
+
 	touched, err := c.hub.world.ApplyPixels(ctx, ops)
 	if err != nil {
 		c.sendError("failed to apply shape")
@@ -814,7 +880,7 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 		return
 	}
 
-	ok, camX, camY, vw, vh, _, _ := c.viewportCopy()
+	ok, camX, camY, vw, vh, _, username := c.viewportCopy()
 	if !ok {
 		c.sendError("viewport required before drawing")
 		return
@@ -846,6 +912,10 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 	ops := make([]world.PixelOp, len(rasterPts))
 	for i, pt := range rasterPts {
 		ops[i] = world.PixelOp{X: pt.X, Y: pt.Y, R: msg.R, G: msg.G, B: msg.B}
+	}
+
+	if !c.enforceClaims(username, ops) {
+		return
 	}
 
 	touched, err := c.hub.world.ApplyPixels(ctx, ops)

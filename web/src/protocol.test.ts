@@ -142,4 +142,7 @@ test('compact binary protocol encoders & decoders', () => {
     assert.equal(histDec.entries.length, 1);
     assert.equal(histDec.entries[0].message, 'hello world');
   }
+
+  const ccDec = decodeMessage(new Uint8Array([OP.CLAIMS_CHANGED]).buffer);
+  assert.equal(ccDec.op, OP.CLAIMS_CHANGED);
 });

@@ -32,6 +32,9 @@
       <button type="button" id="btn-username" class="ghost-btn" command="show-modal" commandfor="user-dialog">
         <span id="username-label">Artist</span>
       </button>
+      <button type="button" id="btn-claims-open" class="ghost-btn" command="show-modal" commandfor="claims-dialog" title="Manage your plot claim and RBAC permissions">
+        Claims
+      </button>
       <button type="button" id="btn-overlay-open" class="ghost-btn" command="show-modal" commandfor="overlay-dialog" title="Build live OBS or screen overlay URL">
         Overlay
       </button>
@@ -95,6 +98,10 @@
           <input type="checkbox" id="opt-grid" checked>
           <label for="opt-grid">Pixel grid (≥4×)</label>
         </div>
+        <div class="checkbox-row">
+          <input type="checkbox" id="opt-show-claims" checked>
+          <label for="opt-show-claims">Show claims</label>
+        </div>
       </section>
     </aside>
 
@@ -106,6 +113,10 @@
           <button type="button" id="btn-sel-export" class="tb-btn" aria-disabled="true" title="Export active selection as PNG">Export</button>
           <button type="button" id="btn-sel-overlay" class="tb-btn" aria-disabled="true" title="Create live OBS / screen overlay URL from selection">Overlay</button>
           <button type="button" id="btn-sel-clear" class="tb-btn" aria-disabled="true" title="Clear selection or exit paste (Esc)">Clear</button>
+        </div>
+        <span class="toolbar-sep" role="separator" aria-orientation="vertical"></span>
+        <div class="toolbar-group" role="group" aria-label="Plot claim">
+          <button type="button" id="btn-sel-claim" class="tb-btn" title="Claim 512×512 centered on current viewport (or active selection)">Claim</button>
         </div>
         <span class="toolbar-sep" role="separator" aria-orientation="vertical"></span>
         <div class="toolbar-group" role="group" aria-label="Paste stamp controls">
@@ -170,6 +181,22 @@
           <a href="#pixelparty" class="bm-chip" data-hash="#pixelparty">#pixelparty</a>
         </div>
         <ul id="recent-bookmarks" class="bookmark-list" aria-label="Popular bookmarks"></ul>
+      </section>
+
+      <section class="claims-panel">
+        <div class="panel-header-row">
+          <h2 class="panel-heading">Claims</h2>
+          <button type="button" id="btn-claims-manage" class="link-btn" command="show-modal" commandfor="claims-dialog">Manage</button>
+        </div>
+        <div class="typeahead-field">
+          <label for="claim-search-input" class="claims-search-label">Find claim by username</label>
+          <span id="claim-search-hint" class="hint">Type a username and pick a result to jump there.</span>
+          <div class="typeahead-wrap">
+            <input type="search" id="claim-search-input" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="claim-search-results" aria-describedby="claim-search-hint" placeholder="Username..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+            <ul id="claim-search-results" class="typeahead-list" role="listbox" aria-label="Matching claims" hidden></ul>
+          </div>
+          <p id="claim-search-status" class="visually-hidden" role="status" aria-live="polite"></p>
+        </div>
       </section>
     </aside>
   </main>
@@ -368,6 +395,89 @@
     </form>
   </dialog>
 
+  <!-- Claims & RBAC Modal -->
+  <dialog id="claims-dialog" closedby="any" aria-labelledby="claims-dialog-title">
+    <div class="dialog-header">
+      <h2 id="claims-dialog-title">Plot Claims &amp; RBAC</h2>
+      <button type="button" class="icon-btn" commandfor="claims-dialog" command="close" aria-label="Close">×</button>
+    </div>
+
+    <div class="claims-dialog-body">
+      <p class="hint">Each artist can own 1 non-overlapping claim (512×512 centered on your current viewport, or a smaller custom selection). Claiming at a new location warns and overwrites your existing claim.</p>
+
+      <section id="claim-create-card" class="claim-card">
+        <h3 class="claim-section-title">Claim Current Location (512×512)</h3>
+        <p id="claim-vp-preview" class="hint mono-readout"></p>
+        <p id="claim-overwrite-warning" class="claim-warning-box" role="note" hidden></p>
+        <p id="claim-overlap-warning" class="form-error" hidden></p>
+        <div class="claim-actions-row">
+          <button type="button" id="btn-claim-viewport" class="primary-btn">Claim Here (512×512)</button>
+        </div>
+        <div id="claim-overwrite-confirm-row" class="claim-confirm-row claim-warning-box" aria-live="polite" hidden>
+          <span id="claim-overwrite-confirm-text"></span>
+          <button type="button" id="btn-claim-overwrite-confirm" class="danger-btn">Confirm Overwrite</button>
+          <button type="button" id="btn-claim-overwrite-cancel" class="ghost-btn">Cancel</button>
+        </div>
+        <div class="divider-label">or claim a smaller custom selection (≤ 512×512)</div>
+        <p id="claim-sel-preview" class="hint mono-readout">No canvas selection active yet.</p>
+        <div class="claim-actions-row">
+          <button type="button" id="btn-claim-select" class="ghost-btn">Select on Canvas</button>
+          <button type="button" id="btn-claim-create" class="ghost-btn" disabled>Claim Selection</button>
+        </div>
+      </section>
+
+      <section id="my-claim-owned" class="claim-card" hidden>
+        <div class="panel-header-row">
+          <h3 class="claim-section-title">Your Claim <span class="claim-role-badge role-owner">owner</span></h3>
+          <span id="my-claim-size" class="mono-readout hint"></span>
+        </div>
+        <p id="my-claim-bounds" class="mono-readout claim-bounds-text"></p>
+        <div class="claim-actions-row">
+          <button type="button" id="btn-claim-jump" class="ghost-btn">Jump to Claim</button>
+          <button type="button" id="btn-claim-delete" class="danger-btn">Remove Claim</button>
+        </div>
+        <div id="claim-delete-confirm-row" class="claim-confirm-row" hidden>
+          <span class="hint">Release protection on your plot?</span>
+          <button type="button" id="btn-claim-delete-confirm" class="danger-btn">Confirm Remove</button>
+          <button type="button" id="btn-claim-delete-cancel" class="ghost-btn">Cancel</button>
+        </div>
+
+        <form id="claim-member-form" class="claim-member-form">
+          <div class="field-row">
+            <div class="field">
+              <label for="input-claim-member">Collaborator username</label>
+              <input type="text" id="input-claim-member" name="username" maxlength="24" placeholder="Username" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="input-claim-role">Role</label>
+              <select id="input-claim-role" class="dialog-select" name="role">
+                <option value="editor">Editor (can draw)</option>
+                <option value="admin">Admin (draw + manage editors)</option>
+              </select>
+            </div>
+          </div>
+          <div class="claim-actions-row">
+            <button type="submit" class="primary-btn">Grant Access</button>
+          </div>
+        </form>
+
+        <h4 class="claim-members-heading">Collaborators</h4>
+        <ul id="claim-members-list" class="claim-members-list" aria-label="Claim collaborators"></ul>
+      </section>
+
+      <section id="collab-claims-section" class="claim-card" hidden>
+        <h3 class="claim-section-title">Shared With You</h3>
+        <ul id="collab-claims-list" class="collab-claims-list" aria-label="Shared claims"></ul>
+      </section>
+
+      <p id="claims-error" class="form-error" aria-live="polite" hidden></p>
+
+      <div class="dialog-actions">
+        <button type="button" class="ghost-btn" commandfor="claims-dialog" command="close">Close</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Help Modal -->
   <dialog id="help-dialog" closedby="any" aria-labelledby="help-dialog-title">
     <div class="dialog-header">
@@ -385,6 +495,7 @@
         <li><strong>Paste Ghost Stamp:</strong> Press <kbd>Ctrl+V</kbd> (or click <em>Paste</em>) to float a ghost preview under your cursor; click (or touch-drag and release) to stamp repeatedly. Flip/Rotate or toggle <em>Skip White</em> in the bar; press <kbd>Esc</kbd> to exit.</li>
         <li><strong>Hashtag Bookmarks:</strong> Visit <code>/#anyword</code> in the URL bar to hash deterministically into 64-bit world space.</li>
         <li><strong>Live Overlay (OBS / Screens):</strong> Drag any selection and click <em>Overlay</em>, or visit <code>/overlay/&lt;tag&gt;/&lt;W&gt;x&lt;H&gt;</code> or <code>/overlay/&lt;x0&gt;,&lt;y0&gt;..&lt;x1&gt;,&lt;y1&gt;</code> for a live read-only view up to 1920×1080.</li>
+        <li><strong>Claims &amp; RBAC:</strong> Click <em>Claim</em> in the toolbar (always available) or <em>Claims</em> → <em>Manage</em> to claim a 512×512 plot centered on your viewport (or a smaller custom selection). One claim per user, no overlaps with others (claiming again warns and lets you overwrite); grant collaborators <code>editor</code> or <code>admin</code> roles, toggle <em>Show claims</em> in View, or search claims by username.</li>
         <li><strong>Regional Chat:</strong> Chat is scoped to your local 2048×2048 region (plus neighboring 3×3 cells). Click any message coordinate to jump there.</li>
       </ul>
       <div class="dialog-actions">

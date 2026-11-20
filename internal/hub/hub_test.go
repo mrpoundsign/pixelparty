@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/protocol"
 	"github.com/mrpoundsign/pixelparty/internal/raster"
@@ -421,4 +422,91 @@ func TestOverlayReadOnlyClient(t *testing.T) {
 	if px := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
 		t.Fatalf("pixel (10,10) mutated by read-only overlay: got %+v", px)
 	}
+}
+
+func TestClaimsRBACEnforcement(t *testing.T) {
+	h, w, srv := setupHubServer(t)
+	cm, err := claims.New(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetClaims(cm)
+
+	cl, err := cm.Create(context.Background(), "alice", 0, 0, 31, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cm.SetMember(context.Background(), cl.ID, "alice", "bob", claims.RoleEditor); err != nil {
+		t.Fatal(err)
+	}
+
+	cAlice := dialTestClient(t, srv, "alice")
+	cBob := dialTestClient(t, srv, "bob")
+	cCharlie := dialTestClient(t, srv, "charlie")
+
+	for _, c := range []*websocket.Conn{cAlice, cBob, cCharlie} {
+		sendFrame(t, c, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
+		waitForOp(t, c, protocol.OpChatHistory, 2*time.Second)
+	}
+
+	// Bob (editor) can draw inside Alice's claim.
+	pbOk, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  10,
+		BaseY:  10,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 0, G: 200, B: 0}},
+	})
+	sendFrame(t, cBob, pbOk)
+	waitForOp(t, cAlice, protocol.OpPixelBatchBroadcast, 2*time.Second)
+
+	// Charlie (unauthorized) is blocked on pixel batch, shape, and stroke.
+	pbBad, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  15,
+		BaseY:  15,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 255, G: 0, B: 0}},
+	})
+	sendFrame(t, cCharlie, pbBad)
+	errMsg, err := protocol.DecodeError(waitForOp(t, cCharlie, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(errMsg, "alice") {
+		t.Fatalf("expected claim block error for pixel batch, got (%q, %v)", errMsg, err)
+	}
+	waitForOp(t, cCharlie, protocol.OpChunkSparse, 2*time.Second)
+
+	shBad, _ := protocol.EncodeShape(protocol.ShapeMsg{
+		Tool: uint8(raster.ToolRectFilled),
+		X0:   20, Y0: 20, X1: 25, Y1: 25, R: 255, G: 0, B: 0, Size: 1,
+	})
+	sendFrame(t, cCharlie, shBad)
+	if _, err := protocol.DecodeError(waitForOp(t, cCharlie, protocol.OpError, 2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	stBad, _ := protocol.EncodeStroke(protocol.StrokeMsg{
+		Size: 1, R: 255, G: 0, B: 0, BaseX: 25, BaseY: 25,
+		Points: []protocol.StrokeDelta{{DX: 0, DY: 0}},
+	})
+	sendFrame(t, cCharlie, stBad)
+	if _, err := protocol.DecodeError(waitForOp(t, cCharlie, protocol.OpError, 2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify (15,15) remained white while (10,10) remained green.
+	pngBytes, err := w.ExportPNG(context.Background(), 10, 10, 6, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); px != (color.RGBA{0, 200, 0, 255}) {
+		t.Fatalf("bob pixel at (10,10) = %+v, want green", px)
+	}
+	if px := color.RGBAModel.Convert(img.At(5, 5)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("blocked charlie pixel at (15,15) mutated: %+v", px)
+	}
+
+	// BroadcastClaimsChanged delivers OpClaimsChanged to regular clients.
+	h.BroadcastClaimsChanged()
+	waitForOp(t, cAlice, protocol.OpClaimsChanged, 2*time.Second)
+	waitForOp(t, cBob, protocol.OpClaimsChanged, 2*time.Second)
 }

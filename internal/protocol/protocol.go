@@ -29,6 +29,7 @@ const (
 	OpCursorLeave         uint8 = 0x89
 	OpStrokeBroadcast     uint8 = 0x8A
 	OpChunkSparse         uint8 = 0x8B
+	OpClaimsChanged       uint8 = 0x8C
 	OpError               uint8 = 0x8F
 
 	MaxPixelBatch        = 4096
@@ -810,6 +811,10 @@ func DecodeCursorLeave(frame []byte) (CursorLeaveMsg, error) {
 		return CursorLeaveMsg{}, fmt.Errorf("%w: 0x%02x", ErrUnknownOpcode, frame[0])
 	}
 	return CursorLeaveMsg{ClientID: binary.BigEndian.Uint32(frame[1:5])}, nil
+}
+
+func EncodeClaimsChanged() []byte {
+	return []byte{OpClaimsChanged}
 }
 
 func EncodeError(msg string) ([]byte, error) {
