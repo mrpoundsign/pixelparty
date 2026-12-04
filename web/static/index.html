@@ -317,6 +317,7 @@
       <div class="preset-row">
         <button type="button" class="ghost-btn" id="btn-ov-viewport">Current Viewport</button>
         <button type="button" class="ghost-btn" id="btn-ov-selection">Active Selection</button>
+        <button type="button" class="ghost-btn" id="btn-ov-claim" title="Overlay your personal claim">Claim</button>
         <button type="button" class="ghost-btn" id="btn-ov-select">Select on Canvas</button>
         <button type="button" class="ghost-btn" id="btn-ov-800">800×600</button>
         <button type="button" class="ghost-btn" id="btn-ov-720">1280×720</button>
@@ -324,8 +325,8 @@
       </div>
 
       <div class="field">
-        <label for="input-ov-target">Hashtag or 64-bit X,Y</label>
-        <input type="text" id="input-ov-target" name="target" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="#welcome or 0,0" required autofocus>
+        <label for="input-ov-target">Hashtag, 64-bit X,Y, or Personal Claim</label>
+        <input type="text" id="input-ov-target" name="target" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="#welcome, 0,0, or claim:username" required autofocus>
       </div>
 
       <div class="field-row">
@@ -383,7 +384,7 @@
           </span>
         </div>
         <span id="overlay-dims-hint" class="hint mono-readout"></span>
-        <span class="hint">Supports hashtag/size (<code>/overlay/welcome/400.300</code>) or exact rectangle (<code>/overlay/10,20..150,90</code>).</span>
+        <span class="hint">Supports hashtag/size (<code>/overlay/welcome/400.300</code>), exact rectangle (<code>/overlay/10,20..150,90</code>), or personal claim (<code>/overlay/claim/&lt;user&gt;</code>).</span>
       </div>
 
       <p id="overlay-error" class="form-error" aria-live="polite" hidden></p>
@@ -434,6 +435,7 @@
         <p id="my-claim-bounds" class="mono-readout claim-bounds-text"></p>
         <div class="claim-actions-row">
           <button type="button" id="btn-claim-jump" class="ghost-btn">Jump to Claim</button>
+          <button type="button" id="btn-claim-overlay" class="ghost-btn">Overlay</button>
           <button type="button" id="btn-claim-delete" class="danger-btn">Remove Claim</button>
         </div>
         <div id="claim-delete-confirm-row" class="claim-confirm-row" hidden>
@@ -441,6 +443,11 @@
           <button type="button" id="btn-claim-delete-confirm" class="danger-btn">Confirm Remove</button>
           <button type="button" id="btn-claim-delete-cancel" class="ghost-btn">Cancel</button>
         </div>
+
+        <label class="claim-public-toggle">
+          <input type="checkbox" id="opt-claim-public-edit">
+          <span>Allow anyone to edit this area</span>
+        </label>
 
         <form id="claim-member-form" class="claim-member-form">
           <div class="field-row">
@@ -494,7 +501,7 @@
         <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (or <kbd>X</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em> / <em>Overlay</em>.</li>
         <li><strong>Paste Ghost Stamp:</strong> Press <kbd>Ctrl+V</kbd> (or click <em>Paste</em>) to float a ghost preview under your cursor; click (or touch-drag and release) to stamp repeatedly. Flip/Rotate or toggle <em>Skip White</em> in the bar; press <kbd>Esc</kbd> to exit.</li>
         <li><strong>Hashtag Bookmarks:</strong> Visit <code>/#anyword</code> in the URL bar to hash deterministically into 64-bit world space.</li>
-        <li><strong>Live Overlay (OBS / Screens):</strong> Drag any selection and click <em>Overlay</em>, or visit <code>/overlay/&lt;tag&gt;/&lt;W&gt;x&lt;H&gt;</code> or <code>/overlay/&lt;x0&gt;,&lt;y0&gt;..&lt;x1&gt;,&lt;y1&gt;</code> for a live read-only view up to 1920×1080.</li>
+        <li><strong>Live Overlay (OBS / Screens):</strong> Drag any selection and click <em>Overlay</em>, pick <em>Claim</em> in the Overlay dialog to track your personal claim, or visit <code>/overlay/&lt;tag&gt;/&lt;W&gt;x&lt;H&gt;</code>, <code>/overlay/&lt;x0&gt;,&lt;y0&gt;..&lt;x1&gt;,&lt;y1&gt;</code>, or <code>/overlay/claim/&lt;user&gt;</code> for a live read-only view up to 1920×1080.</li>
         <li><strong>Claims &amp; RBAC:</strong> Click <em>Claim</em> in the toolbar (always available) or <em>Claims</em> → <em>Manage</em> to claim a 512×512 plot centered on your viewport (or a smaller custom selection). One claim per user, no overlaps with others (claiming again warns and lets you overwrite); grant collaborators <code>editor</code> or <code>admin</code> roles, toggle <em>Show claims</em> in View, or search claims by username.</li>
         <li><strong>Regional Chat:</strong> Chat is scoped to your local 2048×2048 region (plus neighboring 3×3 cells). Click any message coordinate to jump there.</li>
       </ul>

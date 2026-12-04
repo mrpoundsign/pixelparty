@@ -77,6 +77,7 @@ test('viewportClaimBounds centers 512x512 on current viewport and clamps to worl
     maxY: atOrigin.maxY,
     width: atOrigin.width,
     height: atOrigin.height,
+    publicEdit: false,
     createdAt: 0,
     members: [],
   });
@@ -152,4 +153,28 @@ test('findOverlappingOtherClaim ignores own claim and catches other owners (incl
   assert.equal(findOverlappingOtherClaim([aliceClaim, bobClaim], 500n, 0n, 600n, 100n, 'alice')?.id, 2);
   // Adjacent without touching returns null.
   assert.equal(findOverlappingOtherClaim([aliceClaim, bobClaim], 512n, 0n, 599n, 100n, 'charlie'), null);
+});
+
+test('publicEdit allows any user to draw while preserving ownership metadata', () => {
+  const openClaim = parseClaimDTO({
+    id: 9,
+    owner: 'Alice',
+    ownerKey: 'alice',
+    minX: '10',
+    minY: '10',
+    maxX: '49',
+    maxY: '49',
+    width: 40,
+    height: 40,
+    publicEdit: true,
+    createdAt: 0,
+    members: [],
+  });
+
+  assert.equal(openClaim.publicEdit, true);
+  assert.equal(claimRoleForUser(openClaim, 'Dave'), 'viewer');
+  assert.equal(canUserDrawInClaim(openClaim, 'Dave'), true);
+  assert.equal(canUserDrawInClaim(openClaim, ''), true);
+  assert.equal(findBlockingClaimForPoint([openClaim], 20n, 20n, 'Dave'), null);
+  assert.equal(findBlockingClaimForRect([openClaim], 0n, 0n, 30n, 30n, 'Dave'), null);
 });

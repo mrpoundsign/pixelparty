@@ -2,9 +2,12 @@ package claims
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/store"
@@ -249,5 +252,102 @@ func TestClaimsReplaceAtomic(t *testing.T) {
 	}
 	if _, collab := mgr2.ForUser("Ed1"); len(collab) != 0 {
 		t.Fatalf("old collaborator survived replacement: %+v", collab)
+	}
+}
+
+func TestClaimsPublicEditAndMigration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy_claims.db")
+
+	// Simulate an existing database created before public_edit existed.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.ExecContext(ctx, `
+		CREATE TABLE claims (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			owner_key TEXT NOT NULL UNIQUE,
+			owner_name TEXT NOT NULL,
+			min_x INTEGER NOT NULL,
+			min_y INTEGER NOT NULL,
+			max_x INTEGER NOT NULL,
+			max_y INTEGER NOT NULL,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+		INSERT INTO claims (owner_key, owner_name, min_x, min_y, max_x, max_y, created_at, updated_at)
+		VALUES ('alice', 'Alice', 0, 0, 50, 50, 1000, 1000);
+	`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cl, _ := mgr.ForUser("Alice")
+	if cl == nil || cl.PublicEdit {
+		t.Fatalf("migrated claim = %+v, want PublicEdit=false", cl)
+	}
+
+	if _, err := mgr.SetMember(ctx, cl.ID, "Alice", "Admin1", RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SetMember(ctx, cl.ID, "Alice", "Ed1", RoleEditor); err != nil {
+		t.Fatal(err)
+	}
+
+	inOps := []world.PixelOp{{X: 10, Y: 10, R: 1, G: 2, B: 3}}
+	if _, blocked := mgr.CheckBlocked("Stranger", inOps); !blocked {
+		t.Fatal("stranger should be blocked initially")
+	}
+
+	// Editor and outsider cannot toggle public edit.
+	if _, err := mgr.SetPublicEdit(ctx, cl.ID, "Ed1", true); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("editor SetPublicEdit got %v, want ErrForbidden", err)
+	}
+	if _, err := mgr.SetPublicEdit(ctx, cl.ID, "Stranger", true); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("stranger SetPublicEdit got %v, want ErrForbidden", err)
+	}
+
+	// Owner enables public edit -> stranger is allowed.
+	updated, err := mgr.SetPublicEdit(ctx, cl.ID, "alice", true)
+	if err != nil || !updated.PublicEdit {
+		t.Fatalf("owner SetPublicEdit(true) = (%+v, %v)", updated, err)
+	}
+	if _, blocked := mgr.CheckBlocked("Stranger", inOps); blocked {
+		t.Fatal("stranger should be allowed when PublicEdit=true")
+	}
+
+	// Persists across reload.
+	mgr2, err := New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, _ := mgr2.ForUser("Alice")
+	if reloaded == nil || !reloaded.PublicEdit {
+		t.Fatalf("reloaded claim = %+v, want PublicEdit=true", reloaded)
+	}
+	if _, blocked := mgr2.CheckBlocked("Stranger", inOps); blocked {
+		t.Fatal("stranger should remain allowed after reload")
+	}
+
+	// Admin disables public edit -> stranger is blocked again.
+	locked, err := mgr2.SetPublicEdit(ctx, cl.ID, "admin1", false)
+	if err != nil || locked.PublicEdit {
+		t.Fatalf("admin SetPublicEdit(false) = (%+v, %v)", locked, err)
+	}
+	if _, blocked := mgr2.CheckBlocked("Stranger", inOps); !blocked {
+		t.Fatal("stranger should be blocked after PublicEdit=false")
 	}
 }

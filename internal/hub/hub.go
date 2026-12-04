@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"math"
@@ -18,6 +19,7 @@ import (
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/protocol"
 	"github.com/mrpoundsign/pixelparty/internal/raster"
+	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 	"github.com/mrpoundsign/pixelparty/internal/world"
 )
@@ -29,45 +31,19 @@ const (
 	viewportEditMargin  = int64(256)
 	chatHistoryLimit    = 50
 	maxSentChunkTracked = 512
+	rateResyncDelay     = 150 * time.Millisecond
+	maxResyncChunks     = 64
 )
-
-type rateBucket struct {
-	tokens   float64
-	max      float64
-	rate     float64 // tokens per second
-	lastTime time.Time
-}
-
-func newRateBucket(maxTokens, refillPerSec float64) rateBucket {
-	return rateBucket{
-		tokens:   maxTokens,
-		max:      maxTokens,
-		rate:     refillPerSec,
-		lastTime: time.Now(),
-	}
-}
-
-func (b *rateBucket) allow(cost float64) bool {
-	now := time.Now()
-	elapsed := now.Sub(b.lastTime).Seconds()
-	b.lastTime = now
-	if elapsed > 0 {
-		b.tokens = min(b.max, b.tokens+elapsed*b.rate)
-	}
-	if b.tokens < cost {
-		return false
-	}
-	b.tokens -= cost
-	return true
-}
 
 type Client struct {
 	hub  *Hub
 	conn *websocket.Conn
 	id   uint32
+	ip   string
 
 	send         chan []byte
 	resyncNotify chan struct{}
+	resyncLater  chan struct{}
 	done         chan struct{}
 	closeOnce    sync.Once
 
@@ -89,10 +65,16 @@ type Client struct {
 	region      coord.RegionKey
 
 	// Only accessed by the single readLoop goroutine of this client
-	sentChunks     map[coord.ChunkKey]uint64
-	drawBucket     rateBucket
-	chatBucket     rateBucket
-	lastCursorSent time.Time
+	sentChunks        map[coord.ChunkKey]uint64
+	lastViewportSet   bool
+	lastRegion        coord.RegionKey
+	drawFrameBucket   ratelimit.Bucket
+	drawPixelBucket   ratelimit.Bucket
+	chatBucket        ratelimit.Bucket
+	viewportBucket    ratelimit.Bucket
+	helloBucket       ratelimit.Bucket
+	errorNoticeBucket ratelimit.Bucket
+	lastCursorSent    time.Time
 }
 
 func (c *Client) closeDone() {
@@ -124,6 +106,16 @@ func (c *Client) enqueue(frame []byte, fallbackChunks []coord.ChunkKey) {
 	}
 }
 
+// Option configures Hub behavior.
+type Option func(*Hub)
+
+// WithRateLimits overrides the default WebSocket and per-client rate limiting configuration.
+func WithRateLimits(cfg ratelimit.Config) Option {
+	return func(h *Hub) {
+		h.rlCfg = cfg
+	}
+}
+
 // Hub coordinates WebSocket clients, spatial chunk subscriptions, regional chat, and presence.
 type Hub struct {
 	world  *world.World
@@ -131,20 +123,39 @@ type Hub struct {
 	claims atomic.Pointer[claims.Manager]
 	nextID atomic.Uint32
 
+	rlCfg            ratelimit.Config
+	wsUpgradeLimiter *ratelimit.KeyedLimiter
+	connTracker      *ratelimit.ConnTracker
+	ipPixelLimiter   *ratelimit.KeyedLimiter
+	ipChatLimiter    *ratelimit.KeyedLimiter
+
 	mu         sync.RWMutex
 	clients    map[*Client]struct{}
 	chunkSubs  map[coord.ChunkKey]map[*Client]struct{}
 	regionSubs map[coord.RegionKey]map[*Client]struct{}
 }
 
-func New(w *world.World, st *store.Store) *Hub {
-	return &Hub{
+func New(w *world.World, st *store.Store, opts ...Option) *Hub {
+	h := &Hub{
 		world:      w,
 		store:      st,
+		rlCfg:      ratelimit.DefaultConfig(),
 		clients:    make(map[*Client]struct{}),
 		chunkSubs:  make(map[coord.ChunkKey]map[*Client]struct{}),
 		regionSubs: make(map[coord.RegionKey]map[*Client]struct{}),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	if !h.rlCfg.Disabled {
+		h.wsUpgradeLimiter = ratelimit.NewKeyedLimiter(h.rlCfg.WSUpgrade, h.rlCfg.IdleTTL, h.rlCfg.MaxTrackedIPs, nil)
+		h.connTracker = ratelimit.NewConnTracker(h.rlCfg.MaxConnsPerIP, h.rlCfg.MaxConnsTotal)
+		h.ipPixelLimiter = ratelimit.NewKeyedLimiter(h.rlCfg.IPDrawPixels, h.rlCfg.IdleTTL, h.rlCfg.MaxTrackedIPs, nil)
+		h.ipChatLimiter = ratelimit.NewKeyedLimiter(h.rlCfg.IPChat, h.rlCfg.IdleTTL, h.rlCfg.MaxTrackedIPs, nil)
+	}
+	return h
 }
 
 func (h *Hub) SetClaims(cm *claims.Manager) {
@@ -156,9 +167,6 @@ func (h *Hub) BroadcastClaimsChanged() {
 	h.mu.RLock()
 	targets := make([]*Client, 0, len(h.clients))
 	for cl := range h.clients {
-		if cl.readOnly {
-			continue
-		}
 		targets = append(targets, cl)
 	}
 	h.mu.RUnlock()
@@ -194,28 +202,79 @@ func (h *Hub) Shutdown() {
 	}
 }
 
+func writeUpgradeError(w http.ResponseWriter, status int, retryAfter, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
 func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
+	ip := ratelimit.ClientIP(r, h.rlCfg.TrustProxy)
+	if !h.rlCfg.Disabled {
+		if h.wsUpgradeLimiter != nil {
+			if ok, retry := h.wsUpgradeLimiter.Allow(ip); !ok {
+				writeUpgradeError(w, http.StatusTooManyRequests, ratelimit.RetryAfterSeconds(retry), "too many connection attempts; please retry shortly")
+				return
+			}
+		}
+		if h.connTracker != nil {
+			release, reason, statusCode, ok := h.connTracker.Acquire(ip)
+			if !ok {
+				writeUpgradeError(w, statusCode, "5", reason)
+				return
+			}
+			defer release()
+		}
+	}
+
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	conn.SetReadLimit(maxReadBytes)
 
+	var (
+		drawFrameLimit  ratelimit.Limit
+		drawPixelLimit  ratelimit.Limit
+		chatLimit       ratelimit.Limit
+		viewportLimit   ratelimit.Limit
+		helloLimit      ratelimit.Limit
+		errNoticeLimit  ratelimit.Limit
+	)
+	if !h.rlCfg.Disabled {
+		drawFrameLimit = h.rlCfg.ClientDrawFrames
+		drawPixelLimit = h.rlCfg.ClientDrawPixels
+		chatLimit = h.rlCfg.ClientChat
+		viewportLimit = h.rlCfg.ClientViewport
+		helloLimit = h.rlCfg.ClientHello
+		errNoticeLimit = h.rlCfg.ClientErrorNotice
+	}
+
 	readOnly := r.URL.Query().Get("mode") == "overlay"
 	id := h.nextID.Add(1)
 	client := &Client{
-		hub:          h,
-		conn:         conn,
-		id:           id,
-		readOnly:     readOnly,
-		username:     defaultUsername(id),
-		send:         make(chan []byte, sendQueueSize),
-		resyncNotify: make(chan struct{}, 1),
-		done:         make(chan struct{}),
-		resyncChunks: make(map[coord.ChunkKey]struct{}),
-		sentChunks:   make(map[coord.ChunkKey]uint64),
-		drawBucket:   newRateBucket(200, 200),
-		chatBucket:   newRateBucket(5, 1),
+		hub:               h,
+		conn:              conn,
+		id:                id,
+		ip:                ip,
+		readOnly:          readOnly,
+		username:          defaultUsername(id),
+		send:              make(chan []byte, sendQueueSize),
+		resyncNotify:      make(chan struct{}, 1),
+		resyncLater:       make(chan struct{}, 1),
+		done:              make(chan struct{}),
+		resyncChunks:      make(map[coord.ChunkKey]struct{}),
+		sentChunks:        make(map[coord.ChunkKey]uint64),
+		drawFrameBucket:   ratelimit.NewBucket(drawFrameLimit, nil),
+		drawPixelBucket:   ratelimit.NewBucket(drawPixelLimit, nil),
+		chatBucket:        ratelimit.NewBucket(chatLimit, nil),
+		viewportBucket:    ratelimit.NewBucket(viewportLimit, nil),
+		helloBucket:       ratelimit.NewBucket(helloLimit, nil),
+		errorNoticeBucket: ratelimit.NewBucket(errNoticeLimit, nil),
 	}
 
 	h.register(client)
@@ -316,6 +375,16 @@ func (h *Hub) unregister(c *Client) {
 }
 
 func (c *Client) writeLoop(ctx context.Context) {
+	var (
+		deferredTimer *time.Timer
+		deferredC     <-chan time.Time
+	)
+	defer func() {
+		if deferredTimer != nil {
+			deferredTimer.Stop()
+		}
+	}()
+
 	for {
 		select {
 		case <-c.done:
@@ -332,6 +401,20 @@ func (c *Client) writeLoop(ctx context.Context) {
 				return
 			}
 		case <-c.resyncNotify:
+			if deferredTimer != nil {
+				deferredTimer.Stop()
+				deferredTimer = nil
+				deferredC = nil
+			}
+			c.flushResyncChunks(ctx)
+		case <-c.resyncLater:
+			if deferredTimer == nil {
+				deferredTimer = time.NewTimer(rateResyncDelay)
+				deferredC = deferredTimer.C
+			}
+		case <-deferredC:
+			deferredTimer = nil
+			deferredC = nil
 			c.flushResyncChunks(ctx)
 		}
 	}
@@ -457,6 +540,99 @@ func (c *Client) sendError(msg string) {
 	}
 }
 
+func (c *Client) sendRateLimitError(msg string) {
+	if c.hub.rlCfg.Disabled {
+		c.sendError(msg)
+		return
+	}
+	if ok, _ := c.errorNoticeBucket.Allow(1); ok {
+		c.sendError(msg)
+	}
+}
+
+func (c *Client) allowDrawPixels(pixelCost int) bool {
+	if c.hub.rlCfg.Disabled {
+		return true
+	}
+	if pixelCost < 1 {
+		pixelCost = 1
+	}
+	cost := float64(pixelCost)
+	if ok, _ := c.drawPixelBucket.Allow(cost); !ok {
+		c.sendRateLimitError("drawing rate limit exceeded")
+		return false
+	}
+	if c.hub.ipPixelLimiter != nil {
+		if ok, _ := c.hub.ipPixelLimiter.AllowCost(c.ip, cost); !ok {
+			c.drawPixelBucket.Refund(cost)
+			c.sendRateLimitError("drawing rate limit exceeded")
+			return false
+		}
+	}
+	return true
+}
+
+func absDiffU64(a, b int64) uint64 {
+	if a >= b {
+		return uint64(a) - uint64(b)
+	}
+	return uint64(b) - uint64(a)
+}
+
+func estimateShapePixels(msg protocol.ShapeMsg) (int, bool) {
+	spanX := absDiffU64(msg.X0, msg.X1)
+	spanY := absDiffU64(msg.Y0, msg.Y1)
+	if spanX > uint64(coord.MaxViewportW) || spanY > uint64(coord.MaxViewportH) {
+		return 0, false
+	}
+	size := msg.Size
+	if size < 1 {
+		size = 1
+	} else if size > raster.MaxBrushSize {
+		size = raster.MaxBrushSize
+	}
+	w := int(spanX) + 1
+	h := int(spanY) + 1
+	s := int(size)
+	switch raster.Tool(msg.Tool) {
+	case raster.ToolRectFilled:
+		return w * h, true
+	case raster.ToolCircleFilled:
+		return max(1, (w*h*4+4)/5), true
+	case raster.ToolLine:
+		return max(w, h)*s + s*s, true
+	case raster.ToolRect, raster.ToolCircle:
+		return 2*(w+h)*s + s*s, true
+	default:
+		return 0, false
+	}
+}
+
+func estimateStrokePixels(pts []raster.Point, size uint8) (int, bool) {
+	if len(pts) == 0 {
+		return 0, false
+	}
+	if size < 1 {
+		size = 1
+	} else if size > raster.MaxBrushSize {
+		size = raster.MaxBrushSize
+	}
+	s := int(size)
+	if len(pts) == 1 {
+		return s * s, true
+	}
+	steps := 0
+	for i := 0; i < len(pts)-1; i++ {
+		dx := absDiffU64(pts[i].X, pts[i+1].X)
+		dy := absDiffU64(pts[i].Y, pts[i+1].Y)
+		if dx > uint64(coord.MaxViewportW) || dy > uint64(coord.MaxViewportH) {
+			return 0, false
+		}
+		steps += max(int(dx), int(dy))
+	}
+	return steps*s + s*s, true
+}
+
 func sanitizeUsername(raw string, id uint32) string {
 	s := strings.TrimSpace(raw)
 	var b strings.Builder
@@ -498,6 +674,13 @@ func sanitizeChatMessage(raw string) string {
 }
 
 func (c *Client) handleHello(data []byte) {
+	if !c.hub.rlCfg.Disabled {
+		if ok, _ := c.helloBucket.Allow(1); !ok {
+			c.sendRateLimitError("username change rate limit exceeded")
+			return
+		}
+	}
+
 	rawName, err := protocol.DecodeHello(data)
 	if err != nil {
 		c.sendError("invalid hello frame")
@@ -522,6 +705,13 @@ func (c *Client) handleHello(data []byte) {
 }
 
 func (c *Client) handleViewport(ctx context.Context, data []byte) {
+	if !c.hub.rlCfg.Disabled {
+		if ok, _ := c.viewportBucket.Allow(1); !ok {
+			c.sendRateLimitError("viewport update rate limit exceeded")
+			return
+		}
+	}
+
 	msg, err := protocol.DecodeViewport(data)
 	if err != nil {
 		c.sendError("invalid viewport frame")
@@ -565,6 +755,24 @@ func (c *Client) handleViewport(ctx context.Context, data []byte) {
 	centerX := camX + int64(vw)/2
 	centerY := camY + int64(vh)/2
 	newRegion := coord.RegionOfPoint(centerX, centerY)
+
+	if !c.hub.rlCfg.Disabled {
+		extraCost := 0.0
+		if c.readOnly {
+			extraCost += 3.0
+		}
+		if c.lastViewportSet && c.lastRegion != newRegion {
+			extraCost += 2.0
+		}
+		if extraCost > 0 {
+			if ok, _ := c.viewportBucket.Allow(extraCost); !ok {
+				c.sendRateLimitError("viewport update rate limit exceeded")
+				return
+			}
+		}
+	}
+	c.lastViewportSet = true
+	c.lastRegion = newRegion
 
 	var (
 		hadViewport   bool
@@ -752,6 +960,112 @@ func (c *Client) resyncPixelOps(ops []world.PixelOp) {
 	}
 }
 
+func (c *Client) queueDeferredResync(keys []coord.ChunkKey) {
+	if len(keys) == 0 {
+		return
+	}
+	c.resyncMu.Lock()
+	for _, ck := range keys {
+		if len(c.resyncChunks) >= maxResyncChunks {
+			break
+		}
+		c.resyncChunks[ck] = struct{}{}
+	}
+	c.resyncMu.Unlock()
+
+	select {
+	case c.resyncLater <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) resyncViewportDeferred() {
+	c.hub.mu.RLock()
+	if !c.hasViewport {
+		c.hub.mu.RUnlock()
+		return
+	}
+	minCX, maxCX, minCY, maxCY := c.minCX, c.maxCX, c.minCY, c.maxCY
+	c.hub.mu.RUnlock()
+
+	keys := make([]coord.ChunkKey, 0, min(maxResyncChunks, int((maxCX-minCX+1)*(maxCY-minCY+1))))
+	for cy := minCY; cy <= maxCY && len(keys) < maxResyncChunks; cy++ {
+		for cx := minCX; cx <= maxCX && len(keys) < maxResyncChunks; cx++ {
+			keys = append(keys, coord.ChunkKey{CX: cx, CY: cy})
+		}
+	}
+	c.queueDeferredResync(keys)
+}
+
+func (c *Client) resyncPixelOpsDeferred(ops []world.PixelOp) {
+	if len(ops) == 0 {
+		return
+	}
+	keys := make([]coord.ChunkKey, 0, min(len(ops), maxResyncChunks))
+	seen := make(map[coord.ChunkKey]struct{})
+	for _, op := range ops {
+		ck := coord.ChunkKey{CX: coord.ChunkOf(op.X), CY: coord.ChunkOf(op.Y)}
+		if _, ok := seen[ck]; ok {
+			continue
+		}
+		seen[ck] = struct{}{}
+		keys = append(keys, ck)
+		if len(keys) >= maxResyncChunks {
+			break
+		}
+	}
+	c.queueDeferredResync(keys)
+}
+
+func (c *Client) resyncRectDeferred(x0, y0, x1, y1 int64, brushSize uint8) {
+	minX, maxX := min(x0, x1), max(x0, x1)
+	minY, maxY := min(y0, y1), max(y0, y1)
+	pad := int64(brushSize)
+	if pad > int64(raster.MaxBrushSize) {
+		pad = int64(raster.MaxBrushSize)
+	}
+	minX = coord.ClampWorld(minX - pad)
+	maxX = coord.ClampWorld(maxX + pad)
+	minY = coord.ClampWorld(minY - pad)
+	maxY = coord.ClampWorld(maxY + pad)
+
+	minCX := coord.ChunkOf(minX)
+	maxCX := coord.ChunkOf(maxX)
+	minCY := coord.ChunkOf(minY)
+	maxCY := coord.ChunkOf(maxY)
+
+	keys := make([]coord.ChunkKey, 0, maxResyncChunks)
+	for cy := minCY; cy <= maxCY && len(keys) < maxResyncChunks; cy++ {
+		for cx := minCX; cx <= maxCX && len(keys) < maxResyncChunks; cx++ {
+			keys = append(keys, coord.ChunkKey{CX: cx, CY: cy})
+		}
+	}
+	c.queueDeferredResync(keys)
+}
+
+func (c *Client) resyncPointsDeferred(pts []raster.Point, brushSize uint8) {
+	if len(pts) == 0 {
+		return
+	}
+	minX, maxX := pts[0].X, pts[0].X
+	minY, maxY := pts[0].Y, pts[0].Y
+	for _, pt := range pts[1:] {
+		if pt.X < minX {
+			minX = pt.X
+		}
+		if pt.X > maxX {
+			maxX = pt.X
+		}
+		if pt.Y < minY {
+			minY = pt.Y
+		}
+		if pt.Y > maxY {
+			maxY = pt.Y
+		}
+	}
+	c.resyncRectDeferred(minX, minY, maxX, maxY, brushSize)
+}
+
 func (c *Client) enforceClaims(username string, ops []world.PixelOp) bool {
 	cm := c.hub.claims.Load()
 	if cm == nil {
@@ -766,9 +1080,12 @@ func (c *Client) enforceClaims(username string, ops []world.PixelOp) bool {
 }
 
 func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
-	if !c.drawBucket.allow(1) {
-		c.sendError("drawing rate limit exceeded")
-		return
+	if !c.hub.rlCfg.Disabled {
+		if ok, _ := c.drawFrameBucket.Allow(1); !ok {
+			c.sendRateLimitError("drawing rate limit exceeded")
+			c.resyncViewportDeferred()
+			return
+		}
 	}
 
 	msg, err := protocol.DecodePixelBatch(data)
@@ -794,6 +1111,11 @@ func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
 		ops[i] = world.PixelOp{X: px, Y: py, R: p.R, G: p.G, B: p.B}
 	}
 
+	if !c.allowDrawPixels(len(ops)) {
+		c.resyncPixelOpsDeferred(ops)
+		return
+	}
+
 	if !c.enforceClaims(username, ops) {
 		return
 	}
@@ -812,9 +1134,12 @@ func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
 }
 
 func (c *Client) handleShape(ctx context.Context, data []byte) {
-	if !c.drawBucket.allow(2) {
-		c.sendError("drawing rate limit exceeded")
-		return
+	if !c.hub.rlCfg.Disabled {
+		if ok, _ := c.drawFrameBucket.Allow(1); !ok {
+			c.sendRateLimitError("drawing rate limit exceeded")
+			c.resyncViewportDeferred()
+			return
+		}
 	}
 
 	msg, err := protocol.DecodeShape(data)
@@ -838,6 +1163,13 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 		msg.Size = 1
 	} else if msg.Size > raster.MaxBrushSize {
 		msg.Size = raster.MaxBrushSize
+	}
+
+	if est, ok := estimateShapePixels(msg); ok {
+		if !c.allowDrawPixels(est) {
+			c.resyncRectDeferred(msg.X0, msg.Y0, msg.X1, msg.Y1, msg.Size)
+			return
+		}
 	}
 
 	pts, err := raster.RasterizeShape(raster.Tool(msg.Tool), msg.X0, msg.Y0, msg.X1, msg.Y1, msg.Size)
@@ -869,9 +1201,12 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 }
 
 func (c *Client) handleStroke(ctx context.Context, data []byte) {
-	if !c.drawBucket.allow(1) {
-		c.sendError("drawing rate limit exceeded")
-		return
+	if !c.hub.rlCfg.Disabled {
+		if ok, _ := c.drawFrameBucket.Allow(1); !ok {
+			c.sendRateLimitError("drawing rate limit exceeded")
+			c.resyncViewportDeferred()
+			return
+		}
 	}
 
 	msg, err := protocol.DecodeStroke(data)
@@ -903,6 +1238,13 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 		pts[i] = raster.Point{X: px, Y: py}
 	}
 
+	if est, ok := estimateStrokePixels(pts, msg.Size); ok {
+		if !c.allowDrawPixels(est) {
+			c.resyncPointsDeferred(pts, msg.Size)
+			return
+		}
+	}
+
 	rasterPts, err := raster.RasterizeStroke(pts, msg.Size)
 	if err != nil {
 		c.sendError(err.Error())
@@ -932,9 +1274,18 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 }
 
 func (c *Client) handleChatSend(ctx context.Context, data []byte) {
-	if !c.chatBucket.allow(1) {
-		c.sendError("chat rate limit exceeded")
-		return
+	if !c.hub.rlCfg.Disabled {
+		if ok, _ := c.chatBucket.Allow(1); !ok {
+			c.sendRateLimitError("chat rate limit exceeded")
+			return
+		}
+		if c.hub.ipChatLimiter != nil {
+			if ok, _ := c.hub.ipChatLimiter.Allow(c.ip); !ok {
+				c.chatBucket.Refund(1)
+				c.sendRateLimitError("chat rate limit exceeded")
+				return
+			}
+		}
 	}
 
 	rawMsg, err := protocol.DecodeChatSend(data)

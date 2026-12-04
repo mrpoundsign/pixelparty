@@ -1,7 +1,8 @@
 import { CHUNK_SIZE, chunkOf, localOf, chunkOrigin } from './sha256.ts';
 import { rasterizeShape, rasterizeStroke, type PointTuple } from './raster.ts';
 import { OP, encodeViewport, decodeMessage, type PixelDelta } from './protocol.ts';
-import { parseOverlayURL, type OverlaySpec } from './overlay-url.ts';
+import { applyClaimBoundsToSpec, parseOverlayURL, type OverlaySpec } from './overlay-url.ts';
+import { parseClaimDTO, type ClaimDTO } from './claims.ts';
 
 const MAX_LOCAL_CHUNKS = 128;
 
@@ -46,7 +47,12 @@ const hudLabel = byId<HTMLSpanElement>('hud-label');
 const ctx = mustContext2D(overlayCanvas, { alpha: true });
 const cursorCtx = mustContext2D(cursorCanvas, { alpha: true });
 
-let spec: OverlaySpec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+let baseSpec: OverlaySpec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+let spec: OverlaySpec = baseSpec;
+type ClaimOverlayState = 'none' | 'loading' | 'resolved' | 'missing' | 'no-user';
+let claimState: ClaimOverlayState = baseSpec.claimOwner !== null ? 'loading' : 'none';
+let claimFetchSeq = 0;
+
 const chunkCache = new Map<string, ChunkCacheEntry>();
 const remoteCursors = new Map<number, RemoteCursor>();
 
@@ -178,16 +184,39 @@ function updateFitLayout(): void {
   }
 }
 
+function effectiveClaimOwner(s: OverlaySpec): string {
+  if (s.claimOwner === null) return '';
+  const explicit = s.claimOwner.trim();
+  if (explicit) return explicit;
+  return (localStorage.getItem('pixelparty_username') || '').trim();
+}
+
+function formatSpecLocation(s: OverlaySpec): string {
+  if (s.claimOwner !== null) {
+    const owner = effectiveClaimOwner(s);
+    return owner ? `claim:${owner}` : 'claim';
+  }
+  if (s.isOrigin) return '#origin';
+  if (s.tag) return `#${s.tag}`;
+  return `@${s.targetX},${s.targetY}`;
+}
+
 function updateHUD(online: boolean): void {
   overlayHud.hidden = !spec.hud;
   if (!spec.hud) return;
   hudDot.classList.toggle('is-online', online);
   hudDot.classList.toggle('is-offline', !online);
-  const loc = spec.isOrigin
-    ? '#origin'
-    : spec.tag
-      ? `#${spec.tag}`
-      : `@${spec.targetX},${spec.targetY}`;
+  const loc = formatSpecLocation(spec);
+  if (baseSpec.claimOwner !== null && claimState !== 'resolved') {
+    const statusSuffix =
+      claimState === 'no-user'
+        ? ' · set username'
+        : claimState === 'missing'
+          ? ' · no claim yet'
+          : ' · loading claim...';
+    hudLabel.textContent = `${loc}${statusSuffix}${online ? '' : ' · reconnecting'}`;
+    return;
+  }
   hudLabel.textContent = `${loc} · ${spec.viewW}×${spec.viewH}${online ? '' : ' · reconnecting'}`;
 }
 
@@ -205,11 +234,7 @@ function applySpecVisuals(): void {
   updateFitLayout();
   updateHUD(ws !== null && ws.readyState === WebSocket.OPEN);
 
-  const locTitle = spec.isOrigin
-    ? '#origin'
-    : spec.tag
-      ? `#${spec.tag}`
-      : `@${spec.targetX},${spec.targetY}`;
+  const locTitle = formatSpecLocation(spec);
   document.title = `PixelParty Overlay — ${locTitle} (${spec.viewW}×${spec.viewH})`;
 }
 
@@ -298,6 +323,13 @@ function renderAll(): void {
   }
   ctx.imageSmoothingEnabled = false;
 
+  if (baseSpec.claimOwner !== null && claimState !== 'resolved') {
+    if (spec.cursors) {
+      cursorCtx.clearRect(0, 0, cursorCanvas.width, cursorCanvas.height);
+    }
+    return;
+  }
+
   const minCX = chunkOf(spec.camX);
   const maxCX = chunkOf(spec.camX + BigInt(spec.viewW - 1));
   const minCY = chunkOf(spec.camY);
@@ -317,8 +349,73 @@ function renderAll(): void {
 }
 
 function sendViewport(): void {
+  if (baseSpec.claimOwner !== null && claimState !== 'resolved') return;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   ws.send(encodeViewport(spec.camX, spec.camY, spec.viewW, spec.viewH));
+}
+
+async function resolveClaimTarget(): Promise<void> {
+  if (baseSpec.claimOwner === null) {
+    claimState = 'none';
+    spec = baseSpec;
+    return;
+  }
+
+  const owner = effectiveClaimOwner(baseSpec);
+  if (!owner) {
+    claimFetchSeq++;
+    claimState = 'no-user';
+    spec = baseSpec;
+    chunkCache.clear();
+    remoteCursors.clear();
+    applySpecVisuals();
+    scheduleRender();
+    return;
+  }
+
+  const seq = ++claimFetchSeq;
+  if (claimState === 'none' || claimState === 'no-user') {
+    claimState = 'loading';
+    applySpecVisuals();
+  }
+
+  try {
+    const res = await fetch(`/api/claims?owner=${encodeURIComponent(owner)}`, { cache: 'no-store' });
+    if (seq !== claimFetchSeq || !res.ok) return;
+    const data = (await res.json()) as { claim: ClaimDTO | null };
+    if (seq !== claimFetchSeq) return;
+
+    if (data.claim) {
+      const parsed = parseClaimDTO(data.claim);
+      const nextSpec = applyClaimBoundsToSpec(baseSpec, parsed);
+      const changed =
+        claimState !== 'resolved' ||
+        nextSpec.camX !== spec.camX ||
+        nextSpec.camY !== spec.camY ||
+        nextSpec.viewW !== spec.viewW ||
+        nextSpec.viewH !== spec.viewH ||
+        nextSpec.claimOwner !== spec.claimOwner;
+      spec = nextSpec;
+      claimState = 'resolved';
+      if (changed) {
+        remoteCursors.clear();
+      }
+      applySpecVisuals();
+      scheduleRender();
+      if (changed) {
+        sendViewport();
+      }
+    } else {
+      claimState = 'missing';
+      spec = baseSpec;
+      chunkCache.clear();
+      remoteCursors.clear();
+      applySpecVisuals();
+      scheduleRender();
+    }
+  } catch {
+    // Keep existing state on transient network error; reconnect or CLAIMS_CHANGED will retry.
+  }
 }
 
 function connectWS(): void {
@@ -330,12 +427,16 @@ function connectWS(): void {
   socket.addEventListener('open', () => {
     if (ws !== socket) return;
     reconnectDelayMs = 500;
+    const reconnected = hasConnectedOnce;
     if (hasConnectedOnce) {
       chunkCache.clear();
       scheduleRender();
     }
     hasConnectedOnce = true;
     updateHUD(true);
+    if (reconnected && baseSpec.claimOwner !== null) {
+      void resolveClaimTarget();
+    }
     sendViewport();
   });
 
@@ -468,6 +569,12 @@ function connectWS(): void {
           }
         }
         break;
+
+      case OP.CLAIMS_CHANGED:
+        if (baseSpec.claimOwner !== null) {
+          void resolveClaimTarget();
+        }
+        break;
     }
   });
 
@@ -487,17 +594,33 @@ window.addEventListener('resize', () => {
 });
 
 window.addEventListener('hashchange', () => {
-  spec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+  baseSpec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+  spec = baseSpec;
+  claimState = baseSpec.claimOwner !== null ? 'loading' : 'none';
+  claimFetchSeq++;
   chunkCache.clear();
   remoteCursors.clear();
   applySpecVisuals();
   scheduleRender();
-  sendViewport();
+  if (baseSpec.claimOwner !== null) {
+    void resolveClaimTarget();
+  } else {
+    sendViewport();
+  }
+});
+
+window.addEventListener('storage', (e) => {
+  if (e.key === 'pixelparty_username' && baseSpec.claimOwner === '') {
+    void resolveClaimTarget();
+  }
 });
 
 applySpecVisuals();
 scheduleRender();
 connectWS();
+if (baseSpec.claimOwner !== null) {
+  void resolveClaimTarget();
+}
 
 setInterval(() => {
   if (spec.cursors && remoteCursors.size > 0) renderCursors();

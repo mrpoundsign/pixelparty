@@ -13,6 +13,10 @@ html.is-transparent body {
   background: transparent;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .overlay-stage {
   position: relative;
   width: 100vw;

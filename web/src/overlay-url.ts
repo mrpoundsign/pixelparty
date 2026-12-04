@@ -31,6 +31,9 @@ export interface OverlaySpec {
   viewH: number;
   tag: string;
   isOrigin: boolean;
+  claimOwner: string | null;
+  hasExplicitDims: boolean;
+  hasExplicitAnchor: boolean;
   anchor: OverlayAnchor;
   bg: string;
   fit: OverlayFit;
@@ -40,13 +43,21 @@ export interface OverlaySpec {
 
 export interface BuildOverlayURLOptions {
   target: string;
-  viewW: number;
-  viewH: number;
+  viewW?: number;
+  viewH?: number;
   bg?: string;
   fit?: OverlayFit;
   anchor?: OverlayAnchor;
   cursors?: boolean;
   hud?: boolean;
+}
+
+export interface ClaimBoundsInput {
+  owner: string;
+  minX: bigint;
+  minY: bigint;
+  width: number;
+  height: number;
 }
 
 function safeDecode(s: string): string {
@@ -85,6 +96,59 @@ export function parseCoordsToken(raw: string): { x: bigint; y: bigint } | null {
   return {
     x: clampWorld(BigInt(xs)),
     y: clampWorld(BigInt(ys)),
+  };
+}
+
+/** Parse `claim` or `claim:<username>` (without leading `#`, so `#claim` stays a hashtag bookmark). */
+export function parseClaimTarget(raw: string): { owner: string } | null {
+  const decoded = safeDecode(raw).trim();
+  if (!decoded || decoded.startsWith('#')) return null;
+  if (decoded.toLowerCase() === 'claim') {
+    return { owner: '' };
+  }
+  const m = /^claim:(.*)$/i.exec(decoded);
+  if (!m) return null;
+  return { owner: m[1].trim() };
+}
+
+/** Resolve a claim-mode OverlaySpec to concrete world camera bounds. */
+export function applyClaimBoundsToSpec(spec: OverlaySpec, claim: ClaimBoundsInput): OverlaySpec {
+  const claimW = clampOverlayDim(claim.width, MAX_EXPORT_W);
+  const claimH = clampOverlayDim(claim.height, MAX_EXPORT_H);
+  const viewW = spec.hasExplicitDims ? spec.viewW : claimW;
+  const viewH = spec.hasExplicitDims ? spec.viewH : claimH;
+  const anchor: OverlayAnchor = spec.hasExplicitAnchor
+    ? spec.anchor
+    : spec.hasExplicitDims
+      ? 'center'
+      : 'tl';
+
+  let targetX: bigint;
+  let targetY: bigint;
+  let rawCamX: bigint;
+  let rawCamY: bigint;
+  if (anchor === 'tl') {
+    targetX = claim.minX;
+    targetY = claim.minY;
+    rawCamX = claim.minX;
+    rawCamY = claim.minY;
+  } else {
+    targetX = claim.minX + BigInt(Math.floor(claimW / 2));
+    targetY = claim.minY + BigInt(Math.floor(claimH / 2));
+    rawCamX = targetX - BigInt(Math.floor(viewW / 2));
+    rawCamY = targetY - BigInt(Math.floor(viewH / 2));
+  }
+
+  return {
+    ...spec,
+    claimOwner: claim.owner,
+    targetX,
+    targetY,
+    camX: clampCamCoord(rawCamX, viewW),
+    camY: clampCamCoord(rawCamY, viewH),
+    viewW,
+    viewH,
+    anchor,
   };
 }
 
@@ -183,6 +247,7 @@ export function parseOverlayURL(pathname: string, search: string, hash: string):
 
   let dims: { w: number; h: number } | null = null;
   let target: OverlayTarget | null = null;
+  let claimOwner: string | null = null;
   let defaultAnchor: OverlayAnchor = 'center';
 
   const qRect = params.get('rect');
@@ -208,44 +273,95 @@ export function parseOverlayURL(pathname: string, search: string, hash: string):
     const qv = params.get('v') ?? params.get('view') ?? params.get('viewport');
     if (qv) dims = parseViewportToken(qv);
   }
-  if (!dims && pathSegs.length >= 2) {
-    dims = parseViewportToken(pathSegs[1]);
-  }
-  if (!dims && pathSegs.length === 1) {
-    dims = parseViewportToken(pathSegs[0]);
-  }
-  if (!dims && hashSegs.length >= 2) {
-    dims = parseViewportToken(hashSegs[1]);
+
+  const parseClaimFromSegments = (segs: string[]): void => {
+    if (segs.length === 0) return;
+    if (segs[0].toLowerCase() === 'claim') {
+      if (segs.length === 1) {
+        claimOwner = '';
+        return;
+      }
+      const maybeDims = parseViewportToken(segs[1]);
+      if (maybeDims !== null) {
+        claimOwner = '';
+        if (!dims) dims = maybeDims;
+      } else {
+        claimOwner = segs[1];
+        if (segs.length >= 3 && !dims) {
+          dims = parseViewportToken(segs[2]);
+        }
+      }
+      return;
+    }
+    const parsed = parseClaimTarget(segs[0]);
+    if (parsed) {
+      claimOwner = parsed.owner;
+      if (segs.length >= 2 && !dims) {
+        dims = parseViewportToken(segs[1]);
+      }
+    }
+  };
+
+  if (!range) {
+    if (params.has('claim')) {
+      claimOwner = (params.get('claim') ?? '').trim();
+    }
+    if (claimOwner === null) {
+      parseClaimFromSegments(pathSegs);
+    }
+    if (claimOwner === null) {
+      parseClaimFromSegments(hashSegs);
+    }
   }
 
+  if (claimOwner === null) {
+    if (!dims && pathSegs.length >= 2) {
+      dims = parseViewportToken(pathSegs[1]);
+    }
+    if (!dims && pathSegs.length === 1) {
+      dims = parseViewportToken(pathSegs[0]);
+    }
+    if (!dims && hashSegs.length >= 2) {
+      dims = parseViewportToken(hashSegs[1]);
+    }
+  } else {
+    defaultAnchor = dims !== null ? 'center' : 'tl';
+  }
+
+  const hasExplicitDims = dims !== null;
   const viewW = dims ? dims.w : DEFAULT_OVERLAY_W;
   const viewH = dims ? dims.h : DEFAULT_OVERLAY_H;
 
-  const qx = params.get('x');
-  const qy = params.get('y');
-  if (!target && qx !== null && qy !== null && /^-?\d+$/.test(qx.trim()) && /^-?\d+$/.test(qy.trim())) {
-    target = {
-      x: clampWorld(BigInt(qx.trim())),
-      y: clampWorld(BigInt(qy.trim())),
-      tag: '',
-      isOrigin: false,
-    };
-  }
-  if (!target) {
-    const qTag = params.get('tag');
-    if (qTag) target = parseTargetToken(qTag);
-  }
-  if (!target && pathSegs.length >= 1 && parseViewportToken(pathSegs[0]) === null) {
-    target = parseTargetToken(pathSegs[0]);
-  }
-  if (!target && hashSegs.length >= 1) {
-    target = parseTargetToken(hashSegs[0]);
-  }
-  if (!target) {
-    target = { x: 0n, y: 0n, tag: 'origin', isOrigin: true };
+  if (claimOwner !== null) {
+    target = { x: 0n, y: 0n, tag: '', isOrigin: false };
+  } else {
+    const qx = params.get('x');
+    const qy = params.get('y');
+    if (!target && qx !== null && qy !== null && /^-?\d+$/.test(qx.trim()) && /^-?\d+$/.test(qy.trim())) {
+      target = {
+        x: clampWorld(BigInt(qx.trim())),
+        y: clampWorld(BigInt(qy.trim())),
+        tag: '',
+        isOrigin: false,
+      };
+    }
+    if (!target) {
+      const qTag = params.get('tag');
+      if (qTag) target = parseTargetToken(qTag);
+    }
+    if (!target && pathSegs.length >= 1 && parseViewportToken(pathSegs[0]) === null) {
+      target = parseTargetToken(pathSegs[0]);
+    }
+    if (!target && hashSegs.length >= 1) {
+      target = parseTargetToken(hashSegs[0]);
+    }
+    if (!target) {
+      target = { x: 0n, y: 0n, tag: 'origin', isOrigin: true };
+    }
   }
 
   const rawAnchor = params.get('anchor')?.trim().toLowerCase();
+  const hasExplicitAnchor = rawAnchor === 'tl' || rawAnchor === 'center';
   const anchor: OverlayAnchor = rawAnchor === 'tl' ? 'tl' : rawAnchor === 'center' ? 'center' : defaultAnchor;
   const rawCamX = anchor === 'tl' ? target.x : target.x - BigInt(Math.floor(viewW / 2));
   const rawCamY = anchor === 'tl' ? target.y : target.y - BigInt(Math.floor(viewH / 2));
@@ -264,6 +380,9 @@ export function parseOverlayURL(pathname: string, search: string, hash: string):
     viewH,
     tag: target.tag,
     isOrigin: target.isOrigin,
+    claimOwner,
+    hasExplicitDims,
+    hasExplicitAnchor,
     anchor,
     bg,
     fit,
@@ -274,24 +393,40 @@ export function parseOverlayURL(pathname: string, search: string, hash: string):
 
 /** Build a clean shareable `/overlay/...` URL from target + viewport dimensions + display options. */
 export function buildOverlayURL(origin: string, opts: BuildOverlayURLOptions): string {
+  const baseOrigin = origin.replace(/\/+$/, '');
+  const q = new URLSearchParams();
+  const bg = parseBgParam(opts.bg ?? '#ffffff');
+  if (bg !== '#ffffff') q.set('bg', bg);
+  if (opts.fit && opts.fit !== 'contain') q.set('fit', opts.fit);
+  if (opts.cursors) q.set('cursors', '1');
+  if (opts.hud) q.set('hud', '1');
+
+  const claim = parseClaimTarget(opts.target);
+  if (claim) {
+    const targetPath = claim.owner ? `claim/${encodeURIComponent(claim.owner)}` : 'claim';
+    if (opts.viewW !== undefined && opts.viewH !== undefined) {
+      const w = clampOverlayDim(opts.viewW, MAX_EXPORT_W);
+      const h = clampOverlayDim(opts.viewH, MAX_EXPORT_H);
+      if (opts.anchor && opts.anchor !== 'center') q.set('anchor', opts.anchor);
+      const query = q.toString();
+      return `${baseOrigin}/overlay/${targetPath}/${w}x${h}${query ? `?${query}` : ''}`;
+    }
+    if (opts.anchor && opts.anchor !== 'tl') q.set('anchor', opts.anchor);
+    const query = q.toString();
+    return `${baseOrigin}/overlay/${targetPath}${query ? `?${query}` : ''}`;
+  }
+
   const parsedTarget = parseTargetToken(opts.target) ?? { x: 0n, y: 0n, tag: 'origin', isOrigin: true };
-  const w = clampOverlayDim(opts.viewW, MAX_EXPORT_W);
-  const h = clampOverlayDim(opts.viewH, MAX_EXPORT_H);
+  const w = clampOverlayDim(opts.viewW ?? DEFAULT_OVERLAY_W, MAX_EXPORT_W);
+  const h = clampOverlayDim(opts.viewH ?? DEFAULT_OVERLAY_H, MAX_EXPORT_H);
 
   const targetSeg =
     parsedTarget.tag && !parsedTarget.isOrigin
       ? encodeURIComponent(parsedTarget.tag)
       : `${parsedTarget.x},${parsedTarget.y}`;
 
-  const q = new URLSearchParams();
-  const bg = parseBgParam(opts.bg ?? '#ffffff');
-  if (bg !== '#ffffff') q.set('bg', bg);
-  if (opts.fit && opts.fit !== 'contain') q.set('fit', opts.fit);
   if (opts.anchor && opts.anchor !== 'center') q.set('anchor', opts.anchor);
-  if (opts.cursors) q.set('cursors', '1');
-  if (opts.hud) q.set('hud', '1');
 
   const query = q.toString();
-  const baseOrigin = origin.replace(/\/+$/, '');
   return `${baseOrigin}/overlay/${targetSeg}/${w}x${h}${query ? `?${query}` : ''}`;
 }

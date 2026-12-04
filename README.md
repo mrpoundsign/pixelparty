@@ -12,6 +12,7 @@ A real-time, massive **signed 64-bit** (`int64` × `int64`) shared pixel canvas 
 - **Deterministic Hashtag Bookmarks**: URL hashes like `/#cats` or `/#pixelparty` hash via SHA-256 into deterministic 64-bit `(x, y)` coordinates, or jump directly with `/#@x,y`.
 - **Regional Chat**: Chat messages scope to `2048×2048` regional cells and route across the surrounding `3×3` neighborhood so nearby artists across region seams stay connected.
 - **Zero-Auth Prototyping Identity**: Typed artist display name saved in `localStorage`.
+- **Built-In HTTP & WebSocket Rate Limiting**: Per-IP HTTP tiers (export, write, read, static) with `Retry-After` `429` responses, an in-flight PNG export concurrency cap, WebSocket upgrade & per-IP/global connection caps, and per-client + per-IP pixel-volume, chat, viewport, and handshake token buckets.
 
 ## Wire Protocol (Why Custom Binary over Msgpack)
 
@@ -58,3 +59,7 @@ Flags:
 - `-db pixelparty.db` — SQLite file path
 - `-web-dir ""` — Optional directory to override embedded static assets during development
 - `-max-chunks 2048` — Maximum chunks kept in the RAM LRU cache
+- `-rate-limit=true` — Enable HTTP and WebSocket rate limiting
+- `-trust-proxy=false` — Trust `X-Real-IP` / `X-Forwarded-For` headers from a reverse proxy for client IP rate limiting
+- `-max-conns 2000` — Maximum total concurrent WebSocket connections (`0` = unlimited)
+- `-max-conns-per-ip 20` — Maximum concurrent WebSocket connections per client IP (`0` = unlimited)

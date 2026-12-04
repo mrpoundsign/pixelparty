@@ -5,6 +5,8 @@ import {
   DEFAULT_OVERLAY_W,
   DEFAULT_OVERLAY_H,
   parseViewportToken,
+  parseClaimTarget,
+  applyClaimBoundsToSpec,
   parseOverlayURL,
   buildOverlayURL,
 } from './overlay-url.ts';
@@ -160,4 +162,160 @@ test('two-corner rectangle ranges parse arbitrary selections with 64-bit clampin
   assert.equal(qRange.viewW, 137);
   assert.equal(qRange.viewH, 43);
   assert.equal(qRange.bg, 'transparent');
+});
+
+test('personal claim overlay URLs parse, build, and resolve bounds cleanly', () => {
+  // parseClaimTarget ignores #claim so hashtags remain intact.
+  assert.deepEqual(parseClaimTarget('claim'), { owner: '' });
+  assert.deepEqual(parseClaimTarget('claim:Alice'), { owner: 'Alice' });
+  assert.deepEqual(parseClaimTarget('CLAIM:Alice%20Smith'), { owner: 'Alice Smith' });
+  assert.equal(parseClaimTarget('#claim'), null);
+  assert.equal(parseClaimTarget('#welcome'), null);
+
+  // Path, hash, and query variants for personal claims
+  const pSelf = parseOverlayURL('/overlay/claim', '', '');
+  assert.equal(pSelf.claimOwner, '');
+  assert.equal(pSelf.hasExplicitDims, false);
+  assert.equal(pSelf.anchor, 'tl');
+
+  const pSelfSized = parseOverlayURL('/overlay/claim/400.300', '', '');
+  assert.equal(pSelfSized.claimOwner, '');
+  assert.equal(pSelfSized.hasExplicitDims, true);
+  assert.equal(pSelfSized.viewW, 400);
+  assert.equal(pSelfSized.viewH, 300);
+  assert.equal(pSelfSized.anchor, 'center');
+
+  const pAlice = parseOverlayURL('/overlay/claim/Alice', '?bg=transparent&cursors=1', '');
+  assert.equal(pAlice.claimOwner, 'Alice');
+  assert.equal(pAlice.hasExplicitDims, false);
+  assert.equal(pAlice.anchor, 'tl');
+  assert.equal(pAlice.bg, 'transparent');
+  assert.equal(pAlice.cursors, true);
+
+  const pAliceSized = parseOverlayURL('/overlay/claim/Alice/800x600', '', '');
+  assert.equal(pAliceSized.claimOwner, 'Alice');
+  assert.equal(pAliceSized.hasExplicitDims, true);
+  assert.equal(pAliceSized.viewW, 800);
+  assert.equal(pAliceSized.viewH, 600);
+  assert.equal(pAliceSized.anchor, 'center');
+
+  const pColon = parseOverlayURL('/overlay/claim:Alice', '', '');
+  assert.equal(pColon.claimOwner, 'Alice');
+  assert.equal(pColon.hasExplicitDims, false);
+
+  const pEncoded = parseOverlayURL('/overlay/claim/Alice%20Smith', '', '');
+  assert.equal(pEncoded.claimOwner, 'Alice Smith');
+
+  const qAlice = parseOverlayURL('/overlay', '?claim=Alice', '');
+  assert.equal(qAlice.claimOwner, 'Alice');
+
+  const qSelf = parseOverlayURL('/overlay', '?claim', '');
+  assert.equal(qSelf.claimOwner, '');
+
+  const hAlice = parseOverlayURL('/overlay', '', '#claim/Alice/640x480');
+  assert.equal(hAlice.claimOwner, 'Alice');
+  assert.equal(hAlice.hasExplicitDims, true);
+  assert.equal(hAlice.viewW, 640);
+  assert.equal(hAlice.viewH, 480);
+
+  // Explicit hashtag #claim still resolves as a hashtag bookmark
+  const tagQ = parseOverlayURL('/overlay', '?tag=claim&v=400.300', '');
+  assert.equal(tagQ.claimOwner, null);
+  assert.equal(tagQ.tag, 'claim');
+  assert.equal(tagQ.viewW, 400);
+  assert.equal(tagQ.viewH, 300);
+
+  const tagPath = parseOverlayURL('/overlay/%23claim/400.300', '', '');
+  assert.equal(tagPath.claimOwner, null);
+  assert.equal(tagPath.tag, 'claim');
+  assert.equal(tagPath.viewW, 400);
+  assert.equal(tagPath.viewH, 300);
+
+  // buildOverlayURL round-trips claim:Alice with and without explicit dimensions
+  const urlExact = buildOverlayURL('http://localhost:8080', {
+    target: 'claim:Alice',
+    bg: 'transparent',
+    hud: true,
+  });
+  const uExact = new URL(urlExact);
+  assert.equal(uExact.pathname, '/overlay/claim/Alice');
+  const parsedExact = parseOverlayURL(uExact.pathname, uExact.search, uExact.hash);
+  assert.equal(parsedExact.claimOwner, 'Alice');
+  assert.equal(parsedExact.hasExplicitDims, false);
+  assert.equal(parsedExact.bg, 'transparent');
+  assert.equal(parsedExact.hud, true);
+
+  const urlCustom = buildOverlayURL('http://localhost:8080', {
+    target: 'claim:Alice',
+    viewW: 800,
+    viewH: 600,
+    anchor: 'center',
+  });
+  const uCustom = new URL(urlCustom);
+  assert.equal(uCustom.pathname, '/overlay/claim/Alice/800x600');
+  const parsedCustom = parseOverlayURL(uCustom.pathname, uCustom.search, uCustom.hash);
+  assert.equal(parsedCustom.claimOwner, 'Alice');
+  assert.equal(parsedCustom.hasExplicitDims, true);
+  assert.equal(parsedCustom.viewW, 800);
+  assert.equal(parsedCustom.viewH, 600);
+  assert.equal(parsedCustom.anchor, 'center');
+
+  // applyClaimBoundsToSpec covers exact bounds, explicit centered, explicit tl, and 64-bit clamping
+  const exactApplied = applyClaimBoundsToSpec(pAlice, {
+    owner: 'Alice',
+    minX: -256n,
+    minY: 100n,
+    width: 512,
+    height: 300,
+  });
+  assert.equal(exactApplied.claimOwner, 'Alice');
+  assert.equal(exactApplied.camX, -256n);
+  assert.equal(exactApplied.camY, 100n);
+  assert.equal(exactApplied.viewW, 512);
+  assert.equal(exactApplied.viewH, 300);
+  assert.equal(exactApplied.anchor, 'tl');
+
+  const centeredApplied = applyClaimBoundsToSpec(pAliceSized, {
+    owner: 'Alice',
+    minX: 100n,
+    minY: 200n,
+    width: 400,
+    height: 200,
+  });
+  assert.equal(centeredApplied.targetX, 300n);
+  assert.equal(centeredApplied.targetY, 300n);
+  assert.equal(centeredApplied.camX, 300n - 400n);
+  assert.equal(centeredApplied.camY, 300n - 300n);
+  assert.equal(centeredApplied.viewW, 800);
+  assert.equal(centeredApplied.viewH, 600);
+
+  const explicitTlSpec = parseOverlayURL('/overlay/claim/Alice/800x600', '?anchor=tl', '');
+  const tlApplied = applyClaimBoundsToSpec(explicitTlSpec, {
+    owner: 'Alice',
+    minX: 100n,
+    minY: 200n,
+    width: 400,
+    height: 200,
+  });
+  assert.equal(tlApplied.camX, 100n);
+  assert.equal(tlApplied.camY, 200n);
+  assert.equal(tlApplied.anchor, 'tl');
+
+  const clampMinApplied = applyClaimBoundsToSpec(pAliceSized, {
+    owner: 'Alice',
+    minX: MIN_WORLD,
+    minY: 0n,
+    width: 100,
+    height: 100,
+  });
+  assert.equal(clampMinApplied.camX, MIN_WORLD);
+
+  const clampMaxApplied = applyClaimBoundsToSpec(pAliceSized, {
+    owner: 'Alice',
+    minX: MAX_WORLD - 99n,
+    minY: 0n,
+    width: 100,
+    height: 100,
+  });
+  assert.equal(clampMaxApplied.camX, MAX_WORLD - 799n);
 });

@@ -17,6 +17,7 @@ export interface ClaimDTO {
   maxY: string;
   width: number;
   height: number;
+  publicEdit?: boolean;
   createdAt: number;
   members: ClaimMemberDTO[];
 }
@@ -37,6 +38,7 @@ export interface Claim {
   maxY: bigint;
   width: number;
   height: number;
+  publicEdit: boolean;
   createdAt: number;
   members: ClaimMember[];
 }
@@ -56,6 +58,7 @@ export function parseClaimDTO(dto: ClaimDTO): Claim {
     maxY: BigInt(dto.maxY),
     width: dto.width,
     height: dto.height,
+    publicEdit: Boolean(dto.publicEdit),
     createdAt: dto.createdAt,
     members: (dto.members ?? []).map((m) => ({
       username: m.username,
@@ -76,6 +79,7 @@ export function claimRoleForUser(claim: Claim, username: string): ClaimRole {
 }
 
 export function canUserDrawInClaim(claim: Claim, username: string): boolean {
+  if (claim.publicEdit) return true;
   const role = claimRoleForUser(claim, username);
   return role === 'owner' || role === 'admin' || role === 'editor';
 }

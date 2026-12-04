@@ -1,0 +1,21 @@
+root = "."
+tmp_dir = "build/tmp"
+
+[build]
+  cmd = "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 build"
+  entrypoint = ["build\\bin\\pixelparty.exe", "-web-dir", "web/static", "-addr", ":9090"]
+  delay = 500
+  exclude_dir = ["build", "node_modules", ".git", "docs", "web/static", "web\\static"]
+  exclude_regex = ["_test\\.go$", "^web[\\\\/]static[\\\\/]"]
+  include_ext = ["go", "ts"]
+  kill_delay = "2s"
+  log = "build/tmp/air-build-errors.log"
+  rerun = false
+  send_interrupt = false
+  stop_on_error = true
+
+[log]
+  time = false
+
+[misc]
+  clean_on_exit = false

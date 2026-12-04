@@ -1042,6 +1042,26 @@ input[aria-invalid="true"] {
   border-color: rgba(16, 185, 129, 0.5);
 }
 
+.claim-role-badge.role-open {
+  background: rgba(14, 165, 233, 0.2);
+  color: #0369a1;
+  border-color: rgba(14, 165, 233, 0.5);
+}
+
+.claim-public-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.claim-public-toggle input[type="checkbox"] {
+  accent-color: var(--accent, #0ea5e9);
+  cursor: pointer;
+}
+
 .claim-warning-box {
   margin: 0;
   padding: 0.5rem 0.65rem;
@@ -1062,6 +1082,9 @@ input[aria-invalid="true"] {
   }
   .claim-role-badge.role-editor {
     color: #6ee7b7;
+  }
+  .claim-role-badge.role-open {
+    color: #7dd3fc;
   }
   .claim-warning-box {
     color: #fde68a;

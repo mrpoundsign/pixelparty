@@ -17,6 +17,7 @@ import (
 
 	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/hub"
+	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/server"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 	"github.com/mrpoundsign/pixelparty/internal/world"
@@ -28,6 +29,10 @@ func main() {
 	dbPath := flag.String("db", "pixelparty.db", "SQLite database file path")
 	webDir := flag.String("web-dir", "", "Optional local directory overriding embedded web/static assets")
 	maxChunks := flag.Int("max-chunks", 2048, "Maximum chunks cached in memory")
+	rateLimit := flag.Bool("rate-limit", true, "Enable HTTP and WebSocket rate limiting")
+	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Real-IP / X-Forwarded-For headers from a reverse proxy for client IP rate limiting")
+	maxConns := flag.Int("max-conns", 2000, "Maximum total concurrent WebSocket connections (0 = unlimited)")
+	maxConnsPerIP := flag.Int("max-conns-per-ip", 20, "Maximum concurrent WebSocket connections per client IP (0 = unlimited)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -48,8 +53,14 @@ func main() {
 		log.Fatalf("load claims: %v", err)
 	}
 
+	rlCfg := ratelimit.DefaultConfig()
+	rlCfg.Disabled = !*rateLimit
+	rlCfg.TrustProxy = *trustProxy
+	rlCfg.MaxConnsTotal = *maxConns
+	rlCfg.MaxConnsPerIP = *maxConnsPerIP
+
 	w := world.New(st, *maxChunks, 3*time.Second)
-	h := hub.New(w, st)
+	h := hub.New(w, st, hub.WithRateLimits(rlCfg))
 	h.SetClaims(cm)
 
 	var staticFS fs.FS = web.StaticFS()
@@ -59,7 +70,7 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
-		Handler:           server.New(w, h, st, cm, staticFS),
+		Handler:           server.New(w, h, st, cm, staticFS, server.WithRateLimits(rlCfg)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

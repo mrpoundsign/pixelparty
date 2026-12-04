@@ -670,6 +670,49 @@ function parseCoordsToken(raw) {
     y: clampWorld(BigInt(ys))
   };
 }
+function parseClaimTarget(raw) {
+  const decoded = safeDecode(raw).trim();
+  if (!decoded || decoded.startsWith("#")) return null;
+  if (decoded.toLowerCase() === "claim") {
+    return { owner: "" };
+  }
+  const m = /^claim:(.*)$/i.exec(decoded);
+  if (!m) return null;
+  return { owner: m[1].trim() };
+}
+function applyClaimBoundsToSpec(spec2, claim) {
+  const claimW = clampOverlayDim(claim.width, MAX_EXPORT_W);
+  const claimH = clampOverlayDim(claim.height, MAX_EXPORT_H);
+  const viewW = spec2.hasExplicitDims ? spec2.viewW : claimW;
+  const viewH = spec2.hasExplicitDims ? spec2.viewH : claimH;
+  const anchor = spec2.hasExplicitAnchor ? spec2.anchor : spec2.hasExplicitDims ? "center" : "tl";
+  let targetX;
+  let targetY;
+  let rawCamX;
+  let rawCamY;
+  if (anchor === "tl") {
+    targetX = claim.minX;
+    targetY = claim.minY;
+    rawCamX = claim.minX;
+    rawCamY = claim.minY;
+  } else {
+    targetX = claim.minX + BigInt(Math.floor(claimW / 2));
+    targetY = claim.minY + BigInt(Math.floor(claimH / 2));
+    rawCamX = targetX - BigInt(Math.floor(viewW / 2));
+    rawCamY = targetY - BigInt(Math.floor(viewH / 2));
+  }
+  return {
+    ...spec2,
+    claimOwner: claim.owner,
+    targetX,
+    targetY,
+    camX: clampCamCoord(rawCamX, viewW),
+    camY: clampCamCoord(rawCamY, viewH),
+    viewW,
+    viewH,
+    anchor
+  };
+}
 function parseTargetToken(raw) {
   const cleaned = safeDecode(raw).trim().replace(/^#+/, "").trim();
   if (!cleaned || cleaned.toLowerCase() === "origin") {
@@ -743,6 +786,7 @@ function parseOverlayURL(pathname, search, hash) {
   const params = new URLSearchParams(search);
   let dims = null;
   let target = null;
+  let claimOwner = null;
   let defaultAnchor = "center";
   const qRect = params.get("rect");
   const range = (qRect ? parseRangeToken(qRect) : null) ?? (pathSegs.length >= 1 ? parseRangeToken(pathSegs[0]) : null) ?? (hashSegs.length >= 1 ? parseRangeToken(hashSegs[0]) : null);
@@ -763,41 +807,89 @@ function parseOverlayURL(pathname, search, hash) {
     const qv = params.get("v") ?? params.get("view") ?? params.get("viewport");
     if (qv) dims = parseViewportToken(qv);
   }
-  if (!dims && pathSegs.length >= 2) {
-    dims = parseViewportToken(pathSegs[1]);
+  const parseClaimFromSegments = (segs) => {
+    if (segs.length === 0) return;
+    if (segs[0].toLowerCase() === "claim") {
+      if (segs.length === 1) {
+        claimOwner = "";
+        return;
+      }
+      const maybeDims = parseViewportToken(segs[1]);
+      if (maybeDims !== null) {
+        claimOwner = "";
+        if (!dims) dims = maybeDims;
+      } else {
+        claimOwner = segs[1];
+        if (segs.length >= 3 && !dims) {
+          dims = parseViewportToken(segs[2]);
+        }
+      }
+      return;
+    }
+    const parsed = parseClaimTarget(segs[0]);
+    if (parsed) {
+      claimOwner = parsed.owner;
+      if (segs.length >= 2 && !dims) {
+        dims = parseViewportToken(segs[1]);
+      }
+    }
+  };
+  if (!range) {
+    if (params.has("claim")) {
+      claimOwner = (params.get("claim") ?? "").trim();
+    }
+    if (claimOwner === null) {
+      parseClaimFromSegments(pathSegs);
+    }
+    if (claimOwner === null) {
+      parseClaimFromSegments(hashSegs);
+    }
   }
-  if (!dims && pathSegs.length === 1) {
-    dims = parseViewportToken(pathSegs[0]);
+  if (claimOwner === null) {
+    if (!dims && pathSegs.length >= 2) {
+      dims = parseViewportToken(pathSegs[1]);
+    }
+    if (!dims && pathSegs.length === 1) {
+      dims = parseViewportToken(pathSegs[0]);
+    }
+    if (!dims && hashSegs.length >= 2) {
+      dims = parseViewportToken(hashSegs[1]);
+    }
+  } else {
+    defaultAnchor = dims !== null ? "center" : "tl";
   }
-  if (!dims && hashSegs.length >= 2) {
-    dims = parseViewportToken(hashSegs[1]);
-  }
+  const hasExplicitDims = dims !== null;
   const viewW = dims ? dims.w : DEFAULT_OVERLAY_W;
   const viewH = dims ? dims.h : DEFAULT_OVERLAY_H;
-  const qx = params.get("x");
-  const qy = params.get("y");
-  if (!target && qx !== null && qy !== null && /^-?\d+$/.test(qx.trim()) && /^-?\d+$/.test(qy.trim())) {
-    target = {
-      x: clampWorld(BigInt(qx.trim())),
-      y: clampWorld(BigInt(qy.trim())),
-      tag: "",
-      isOrigin: false
-    };
-  }
-  if (!target) {
-    const qTag = params.get("tag");
-    if (qTag) target = parseTargetToken(qTag);
-  }
-  if (!target && pathSegs.length >= 1 && parseViewportToken(pathSegs[0]) === null) {
-    target = parseTargetToken(pathSegs[0]);
-  }
-  if (!target && hashSegs.length >= 1) {
-    target = parseTargetToken(hashSegs[0]);
-  }
-  if (!target) {
-    target = { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+  if (claimOwner !== null) {
+    target = { x: 0n, y: 0n, tag: "", isOrigin: false };
+  } else {
+    const qx = params.get("x");
+    const qy = params.get("y");
+    if (!target && qx !== null && qy !== null && /^-?\d+$/.test(qx.trim()) && /^-?\d+$/.test(qy.trim())) {
+      target = {
+        x: clampWorld(BigInt(qx.trim())),
+        y: clampWorld(BigInt(qy.trim())),
+        tag: "",
+        isOrigin: false
+      };
+    }
+    if (!target) {
+      const qTag = params.get("tag");
+      if (qTag) target = parseTargetToken(qTag);
+    }
+    if (!target && pathSegs.length >= 1 && parseViewportToken(pathSegs[0]) === null) {
+      target = parseTargetToken(pathSegs[0]);
+    }
+    if (!target && hashSegs.length >= 1) {
+      target = parseTargetToken(hashSegs[0]);
+    }
+    if (!target) {
+      target = { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+    }
   }
   const rawAnchor = params.get("anchor")?.trim().toLowerCase();
+  const hasExplicitAnchor = rawAnchor === "tl" || rawAnchor === "center";
   const anchor = rawAnchor === "tl" ? "tl" : rawAnchor === "center" ? "center" : defaultAnchor;
   const rawCamX = anchor === "tl" ? target.x : target.x - BigInt(Math.floor(viewW / 2));
   const rawCamY = anchor === "tl" ? target.y : target.y - BigInt(Math.floor(viewH / 2));
@@ -814,11 +906,39 @@ function parseOverlayURL(pathname, search, hash) {
     viewH,
     tag: target.tag,
     isOrigin: target.isOrigin,
+    claimOwner,
+    hasExplicitDims,
+    hasExplicitAnchor,
     anchor,
     bg,
     fit,
     cursors,
     hud
+  };
+}
+
+// web/src/claims.ts
+function normalizeUserKey(raw) {
+  return raw.trim().toLowerCase();
+}
+function parseClaimDTO(dto) {
+  return {
+    id: dto.id,
+    owner: dto.owner,
+    ownerKey: dto.ownerKey || normalizeUserKey(dto.owner),
+    minX: BigInt(dto.minX),
+    minY: BigInt(dto.minY),
+    maxX: BigInt(dto.maxX),
+    maxY: BigInt(dto.maxY),
+    width: dto.width,
+    height: dto.height,
+    publicEdit: Boolean(dto.publicEdit),
+    createdAt: dto.createdAt,
+    members: (dto.members ?? []).map((m) => ({
+      username: m.username,
+      userKey: normalizeUserKey(m.username),
+      role: m.role
+    }))
   };
 }
 
@@ -842,7 +962,10 @@ var hudDot = byId("hud-dot");
 var hudLabel = byId("hud-label");
 var ctx = mustContext2D(overlayCanvas, { alpha: true });
 var cursorCtx = mustContext2D(cursorCanvas, { alpha: true });
-var spec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+var baseSpec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+var spec = baseSpec;
+var claimState = baseSpec.claimOwner !== null ? "loading" : "none";
+var claimFetchSeq = 0;
 var chunkCache = /* @__PURE__ */ new Map();
 var remoteCursors = /* @__PURE__ */ new Map();
 var ws = null;
@@ -956,12 +1079,32 @@ function updateFitLayout() {
     }
   }
 }
+function effectiveClaimOwner(s) {
+  if (s.claimOwner === null) return "";
+  const explicit = s.claimOwner.trim();
+  if (explicit) return explicit;
+  return (localStorage.getItem("pixelparty_username") || "").trim();
+}
+function formatSpecLocation(s) {
+  if (s.claimOwner !== null) {
+    const owner = effectiveClaimOwner(s);
+    return owner ? `claim:${owner}` : "claim";
+  }
+  if (s.isOrigin) return "#origin";
+  if (s.tag) return `#${s.tag}`;
+  return `@${s.targetX},${s.targetY}`;
+}
 function updateHUD(online) {
   overlayHud.hidden = !spec.hud;
   if (!spec.hud) return;
   hudDot.classList.toggle("is-online", online);
   hudDot.classList.toggle("is-offline", !online);
-  const loc = spec.isOrigin ? "#origin" : spec.tag ? `#${spec.tag}` : `@${spec.targetX},${spec.targetY}`;
+  const loc = formatSpecLocation(spec);
+  if (baseSpec.claimOwner !== null && claimState !== "resolved") {
+    const statusSuffix = claimState === "no-user" ? " \xB7 set username" : claimState === "missing" ? " \xB7 no claim yet" : " \xB7 loading claim...";
+    hudLabel.textContent = `${loc}${statusSuffix}${online ? "" : " \xB7 reconnecting"}`;
+    return;
+  }
   hudLabel.textContent = `${loc} \xB7 ${spec.viewW}\xD7${spec.viewH}${online ? "" : " \xB7 reconnecting"}`;
 }
 function applySpecVisuals() {
@@ -975,7 +1118,7 @@ function applySpecVisuals() {
   cursorCanvas.hidden = !spec.cursors;
   updateFitLayout();
   updateHUD(ws !== null && ws.readyState === WebSocket.OPEN);
-  const locTitle = spec.isOrigin ? "#origin" : spec.tag ? `#${spec.tag}` : `@${spec.targetX},${spec.targetY}`;
+  const locTitle = formatSpecLocation(spec);
   document.title = `PixelParty Overlay \u2014 ${locTitle} (${spec.viewW}\xD7${spec.viewH})`;
 }
 function computeContentBox() {
@@ -1050,6 +1193,12 @@ function renderAll() {
     ctx.fillRect(0, 0, w, h);
   }
   ctx.imageSmoothingEnabled = false;
+  if (baseSpec.claimOwner !== null && claimState !== "resolved") {
+    if (spec.cursors) {
+      cursorCtx.clearRect(0, 0, cursorCanvas.width, cursorCanvas.height);
+    }
+    return;
+  }
   const minCX = chunkOf(spec.camX);
   const maxCX = chunkOf(spec.camX + BigInt(spec.viewW - 1));
   const minCY = chunkOf(spec.camY);
@@ -1066,8 +1215,61 @@ function renderAll() {
   renderCursors();
 }
 function sendViewport() {
+  if (baseSpec.claimOwner !== null && claimState !== "resolved") return;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   ws.send(encodeViewport(spec.camX, spec.camY, spec.viewW, spec.viewH));
+}
+async function resolveClaimTarget() {
+  if (baseSpec.claimOwner === null) {
+    claimState = "none";
+    spec = baseSpec;
+    return;
+  }
+  const owner = effectiveClaimOwner(baseSpec);
+  if (!owner) {
+    claimFetchSeq++;
+    claimState = "no-user";
+    spec = baseSpec;
+    chunkCache.clear();
+    remoteCursors.clear();
+    applySpecVisuals();
+    scheduleRender();
+    return;
+  }
+  const seq = ++claimFetchSeq;
+  if (claimState === "none" || claimState === "no-user") {
+    claimState = "loading";
+    applySpecVisuals();
+  }
+  try {
+    const res = await fetch(`/api/claims?owner=${encodeURIComponent(owner)}`, { cache: "no-store" });
+    if (seq !== claimFetchSeq || !res.ok) return;
+    const data = await res.json();
+    if (seq !== claimFetchSeq) return;
+    if (data.claim) {
+      const parsed = parseClaimDTO(data.claim);
+      const nextSpec = applyClaimBoundsToSpec(baseSpec, parsed);
+      const changed = claimState !== "resolved" || nextSpec.camX !== spec.camX || nextSpec.camY !== spec.camY || nextSpec.viewW !== spec.viewW || nextSpec.viewH !== spec.viewH || nextSpec.claimOwner !== spec.claimOwner;
+      spec = nextSpec;
+      claimState = "resolved";
+      if (changed) {
+        remoteCursors.clear();
+      }
+      applySpecVisuals();
+      scheduleRender();
+      if (changed) {
+        sendViewport();
+      }
+    } else {
+      claimState = "missing";
+      spec = baseSpec;
+      chunkCache.clear();
+      remoteCursors.clear();
+      applySpecVisuals();
+      scheduleRender();
+    }
+  } catch {
+  }
 }
 function connectWS() {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -1077,12 +1279,16 @@ function connectWS() {
   socket.addEventListener("open", () => {
     if (ws !== socket) return;
     reconnectDelayMs = 500;
+    const reconnected = hasConnectedOnce;
     if (hasConnectedOnce) {
       chunkCache.clear();
       scheduleRender();
     }
     hasConnectedOnce = true;
     updateHUD(true);
+    if (reconnected && baseSpec.claimOwner !== null) {
+      void resolveClaimTarget();
+    }
     sendViewport();
   });
   socket.addEventListener("message", async (event) => {
@@ -1203,6 +1409,11 @@ function connectWS() {
           }
         }
         break;
+      case OP.CLAIMS_CHANGED:
+        if (baseSpec.claimOwner !== null) {
+          void resolveClaimTarget();
+        }
+        break;
     }
   });
   socket.addEventListener("close", () => {
@@ -1219,16 +1430,31 @@ window.addEventListener("resize", () => {
   renderCursors();
 });
 window.addEventListener("hashchange", () => {
-  spec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+  baseSpec = parseOverlayURL(window.location.pathname, window.location.search, window.location.hash);
+  spec = baseSpec;
+  claimState = baseSpec.claimOwner !== null ? "loading" : "none";
+  claimFetchSeq++;
   chunkCache.clear();
   remoteCursors.clear();
   applySpecVisuals();
   scheduleRender();
-  sendViewport();
+  if (baseSpec.claimOwner !== null) {
+    void resolveClaimTarget();
+  } else {
+    sendViewport();
+  }
+});
+window.addEventListener("storage", (e) => {
+  if (e.key === "pixelparty_username" && baseSpec.claimOwner === "") {
+    void resolveClaimTarget();
+  }
 });
 applySpecVisuals();
 scheduleRender();
 connectWS();
+if (baseSpec.claimOwner !== null) {
+  void resolveClaimTarget();
+}
 setInterval(() => {
   if (spec.cursors && remoteCursors.size > 0) renderCursors();
 }, 2e3);

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image/color"
 	"image/png"
 	"net/http"
@@ -15,11 +16,12 @@ import (
 
 	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/hub"
+	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 	"github.com/mrpoundsign/pixelparty/internal/world"
 )
 
-func setupTestServer(t *testing.T) (http.Handler, *world.World) {
+func setupTestServerWithOpts(t *testing.T, opts ...Option) (http.Handler, *world.World) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "srv.db"))
@@ -42,7 +44,11 @@ func setupTestServer(t *testing.T) (http.Handler, *world.World) {
 		_ = w.Close(context.Background())
 		_ = st.Close()
 	})
-	return New(w, h, st, cm, staticFS), w
+	return New(w, h, st, cm, staticFS, opts...), w
+}
+
+func setupTestServer(t *testing.T) (http.Handler, *world.World) {
+	return setupTestServerWithOpts(t)
 }
 
 func TestHTTPEndpoints(t *testing.T) {
@@ -246,6 +252,233 @@ func TestClaimsHTTPAndRBAC(t *testing.T) {
 		}
 		if rep.Width != 512 || rep.Height != 512 || rep.MinX != "510" || rep.MaxX != "1021" {
 			t.Fatalf("unexpected replaced DTO: %+v", rep)
+		}
+	}
+
+	// Public lookup by owner (?owner=...) returns case-insensitive claimDTO or null.
+	type ownerResp struct {
+		Claim *claimDTO `json:"claim"`
+	}
+	rOwnerEmpty := doJSON(http.MethodGet, "/api/claims?owner=Nobody", "", "")
+	if rOwnerEmpty.Code != http.StatusOK {
+		t.Fatalf("owner=Nobody status=%d body=%s", rOwnerEmpty.Code, rOwnerEmpty.Body.String())
+	}
+	var nobody ownerResp
+	if err := json.Unmarshal(rOwnerEmpty.Body.Bytes(), &nobody); err != nil || nobody.Claim != nil {
+		t.Fatalf("expected claim=null for Nobody, got %+v err=%v", nobody, err)
+	}
+
+	rOwnerAlice := doJSON(http.MethodGet, "/api/claims?owner=alice", "", "")
+	if rOwnerAlice.Code != http.StatusOK {
+		t.Fatalf("owner=alice status=%d body=%s", rOwnerAlice.Code, rOwnerAlice.Body.String())
+	}
+	var aliceRes ownerResp
+	if err := json.Unmarshal(rOwnerAlice.Body.Bytes(), &aliceRes); err != nil || aliceRes.Claim == nil {
+		t.Fatalf("expected Alice claim, got %+v err=%v", aliceRes, err)
+	}
+	if aliceRes.Claim.OwnerKey != "alice" || aliceRes.Claim.MinX != "510" || aliceRes.Claim.MaxX != "1021" {
+		t.Fatalf("unexpected owner=alice claim DTO: %+v", aliceRes.Claim)
+	}
+
+	// Replace Alice's claim again and verify ?owner=Alice reflects updated bounds.
+	if rRep2 := doJSON(http.MethodPost, "/api/claims", "Alice", `{"minX":"1000","minY":"1000","maxX":"1199","maxY":"1149","replace":true}`); rRep2.Code != http.StatusCreated {
+		t.Fatalf("second replace status=%d body=%s", rRep2.Code, rRep2.Body.String())
+	}
+	rOwnerAlice2 := doJSON(http.MethodGet, "/api/claims?owner=Alice", "", "")
+	if rOwnerAlice2.Code != http.StatusOK {
+		t.Fatalf("owner=Alice after replace status=%d", rOwnerAlice2.Code)
+	}
+	var aliceRes2 ownerResp
+	if err := json.Unmarshal(rOwnerAlice2.Body.Bytes(), &aliceRes2); err != nil || aliceRes2.Claim == nil {
+		t.Fatalf("expected updated Alice claim, got %+v err=%v", aliceRes2, err)
+	}
+	if aliceRes2.Claim.MinX != "1000" || aliceRes2.Claim.Width != 200 || aliceRes2.Claim.Height != 150 {
+		t.Fatalf("unexpected updated owner=Alice claim: %+v", aliceRes2.Claim)
+	}
+
+	// Delete Alice's claim and verify ?owner=Alice returns {"claim": null}.
+	if rDel := doJSON(http.MethodDelete, fmt.Sprintf("/api/claims/%d", aliceRes2.Claim.ID), "Alice", ""); rDel.Code != http.StatusOK {
+		t.Fatalf("delete Alice claim status=%d body=%s", rDel.Code, rDel.Body.String())
+	}
+	rOwnerGone := doJSON(http.MethodGet, "/api/claims?owner=Alice", "", "")
+	if rOwnerGone.Code != http.StatusOK {
+		t.Fatalf("owner=Alice after delete status=%d", rOwnerGone.Code)
+	}
+	var aliceGone ownerResp
+	if err := json.Unmarshal(rOwnerGone.Body.Bytes(), &aliceGone); err != nil || aliceGone.Claim != nil {
+		t.Fatalf("expected claim=null after delete, got %+v err=%v", aliceGone, err)
+	}
+}
+
+func TestClaimsPublicEditHTTP(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	doJSON := func(method, url, user, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != "" {
+			buf.WriteString(body)
+		}
+		req := httptest.NewRequest(method, url, &buf)
+		if user != "" {
+			req.Header.Set("X-PixelParty-User", user)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rCreate := doJSON(http.MethodPost, "/api/claims", "Alice", `{"minX":"0","minY":"0","maxX":"50","maxY":"50"}`)
+	if rCreate.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", rCreate.Code, rCreate.Body.String())
+	}
+	if rM := doJSON(http.MethodPut, "/api/claims/1/members", "Alice", `{"username":"Admin1","role":"admin"}`); rM.Code != http.StatusOK {
+		t.Fatalf("add admin status=%d", rM.Code)
+	}
+	if rM := doJSON(http.MethodPut, "/api/claims/1/members", "Alice", `{"username":"Ed1","role":"editor"}`); rM.Code != http.StatusOK {
+		t.Fatalf("add editor status=%d", rM.Code)
+	}
+
+	// Editor & outsider get 403.
+	if r := doJSON(http.MethodPatch, "/api/claims/1", "Ed1", `{"publicEdit":true}`); r.Code != http.StatusForbidden {
+		t.Fatalf("editor PATCH status=%d, want 403", r.Code)
+	}
+	if r := doJSON(http.MethodPatch, "/api/claims/1", "Stranger", `{"publicEdit":true}`); r.Code != http.StatusForbidden {
+		t.Fatalf("stranger PATCH status=%d, want 403", r.Code)
+	}
+
+	// Owner enables publicEdit -> 200 with publicEdit: true.
+	rOpen := doJSON(http.MethodPatch, "/api/claims/1", "Alice", `{"publicEdit":true}`)
+	if rOpen.Code != http.StatusOK {
+		t.Fatalf("owner PATCH status=%d body=%s", rOpen.Code, rOpen.Body.String())
+	}
+	var dto claimDTO
+	if err := json.Unmarshal(rOpen.Body.Bytes(), &dto); err != nil || !dto.PublicEdit {
+		t.Fatalf("expected publicEdit=true DTO, got %+v err=%v", dto, err)
+	}
+
+	// Admin disables publicEdit -> 200 with publicEdit: false.
+	rLock := doJSON(http.MethodPatch, "/api/claims/1", "admin1", `{"publicEdit":false}`)
+	if rLock.Code != http.StatusOK {
+		t.Fatalf("admin PATCH status=%d body=%s", rLock.Code, rLock.Body.String())
+	}
+	if err := json.Unmarshal(rLock.Body.Bytes(), &dto); err != nil || dto.PublicEdit {
+		t.Fatalf("expected publicEdit=false DTO, got %+v err=%v", dto, err)
+	}
+}
+
+func TestHTTPRateLimiting(t *testing.T) {
+	cfg := ratelimit.DefaultConfig()
+	cfg.HTTPExport = ratelimit.Limit{Burst: 2, Rate: 0.01}
+	cfg.HTTPWrite = ratelimit.Limit{Burst: 2, Rate: 0.01}
+	cfg.HTTPRead = ratelimit.Limit{Burst: 3, Rate: 0.01}
+	cfg.TrustProxy = false
+
+	handler, _ := setupTestServerWithOpts(t, WithRateLimits(cfg))
+
+	doReq := func(method, url, remoteAddr, xff string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, url, nil)
+		req.RemoteAddr = remoteAddr
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// /api/export: Burst 2, 3rd returns 429 with Retry-After + JSON error.
+	for i := 0; i < 2; i++ {
+		if r := doReq(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", "198.51.100.10:1111", ""); r.Code != http.StatusOK {
+			t.Fatalf("export #%d status = %d", i+1, r.Code)
+		}
+	}
+	rExp3 := doReq(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", "198.51.100.10:1111", "203.0.113.99")
+	if rExp3.Code != http.StatusTooManyRequests {
+		t.Fatalf("export #3 status = %d, want 429 (and XFF spoof must be ignored when TrustProxy=false)", rExp3.Code)
+	}
+	if rExp3.Header().Get("Retry-After") == "" {
+		t.Fatalf("missing Retry-After header on 429 export")
+	}
+	var errBody map[string]string
+	if err := json.Unmarshal(rExp3.Body.Bytes(), &errBody); err != nil || errBody["error"] == "" {
+		t.Fatalf("expected JSON error body on 429, got %q (err=%v)", rExp3.Body.String(), err)
+	}
+
+	// Different RemoteAddr still gets 200.
+	if rOther := doReq(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", "198.51.100.11:2222", ""); rOther.Code != http.StatusOK {
+		t.Fatalf("export from second IP status = %d, want 200", rOther.Code)
+	}
+
+	// /api/health remains unlimited.
+	for i := 0; i < 10; i++ {
+		if rH := doReq(http.MethodGet, "/api/health", "198.51.100.10:1111", ""); rH.Code != http.StatusOK {
+			t.Fatalf("/api/health #%d status = %d, want 200", i+1, rH.Code)
+		}
+	}
+
+	// /api/bookmark?tag=x&visit=1 uses HTTPWrite (Burst 2), while /api/bookmark?tag=x uses HTTPRead (Burst 3).
+	for i := 0; i < 2; i++ {
+		if r := doReq(http.MethodGet, "/api/bookmark?tag=cats&visit=1", "198.51.100.12:3333", ""); r.Code != http.StatusOK {
+			t.Fatalf("bookmark visit #%d status = %d", i+1, r.Code)
+		}
+	}
+	if r := doReq(http.MethodGet, "/api/bookmark?tag=cats&visit=1", "198.51.100.12:3333", ""); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("bookmark visit #3 status = %d, want 429", r.Code)
+	}
+	for i := 0; i < 3; i++ {
+		if r := doReq(http.MethodGet, "/api/bookmark?tag=cats", "198.51.100.12:3333", ""); r.Code != http.StatusOK {
+			t.Fatalf("bookmark read #%d status = %d, want 200", i+1, r.Code)
+		}
+	}
+	if r := doReq(http.MethodGet, "/api/bookmark?tag=cats", "198.51.100.12:3333", ""); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("bookmark read #4 status = %d, want 429", r.Code)
+	}
+
+	// TrustProxy=true honors rightmost X-Forwarded-For IP.
+	cfgProxy := cfg
+	cfgProxy.TrustProxy = true
+	proxyHandler, _ := setupTestServerWithOpts(t, WithRateLimits(cfgProxy))
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", nil)
+		req.RemoteAddr = "10.0.0.1:9999"
+		req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.50")
+		rec := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("proxy export #%d status = %d", i+1, rec.Code)
+		}
+	}
+	reqBlocked := httptest.NewRequest(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", nil)
+	reqBlocked.RemoteAddr = "10.0.0.1:9999"
+	reqBlocked.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.50") // rightmost still .50 -> blocked
+	recBlocked := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("proxy export #3 with same rightmost XFF status = %d, want 429", recBlocked.Code)
+	}
+	reqOtherClient := httptest.NewRequest(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", nil)
+	reqOtherClient.RemoteAddr = "10.0.0.1:9999"
+	reqOtherClient.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.51") // different rightmost -> allowed
+	recOther := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(recOther, reqOtherClient)
+	if recOther.Code != http.StatusOK {
+		t.Fatalf("proxy export different rightmost XFF status = %d, want 200", recOther.Code)
+	}
+
+	// DisabledConfig bypasses all HTTP limits.
+	disabledHandler, _ := setupTestServerWithOpts(t, WithRateLimits(ratelimit.DisabledConfig()))
+	for i := 0; i < 20; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", nil)
+		req.RemoteAddr = "198.51.100.10:1111"
+		rec := httptest.NewRecorder()
+		disabledHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("disabled rate limit export #%d status = %d, want 200", i+1, rec.Code)
 		}
 	}
 }

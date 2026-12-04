@@ -54,9 +54,17 @@ import {
   type SelectionRect,
   type ClipboardBuffer,
 } from './clipboard.ts';
-import { buildOverlayURL, parseOverlayURL, type OverlayAnchor, type OverlayFit } from './overlay-url.ts';
+import {
+  applyClaimBoundsToSpec,
+  buildOverlayURL,
+  parseClaimTarget,
+  parseOverlayURL,
+  type OverlayAnchor,
+  type OverlayFit,
+} from './overlay-url.ts';
 import {
   parseClaimDTO,
+  normalizeUserKey,
   claimRoleForUser,
   claimCenter,
   viewportClaimBounds,
@@ -282,10 +290,12 @@ const btnClaimCreate = byId<HTMLButtonElement>('btn-claim-create');
 const myClaimSize = byId<HTMLSpanElement>('my-claim-size');
 const myClaimBounds = byId<HTMLParagraphElement>('my-claim-bounds');
 const btnClaimJump = byId<HTMLButtonElement>('btn-claim-jump');
+const btnClaimOverlay = byId<HTMLButtonElement>('btn-claim-overlay');
 const btnClaimDelete = byId<HTMLButtonElement>('btn-claim-delete');
 const claimDeleteConfirmRow = byId<HTMLDivElement>('claim-delete-confirm-row');
 const btnClaimDeleteConfirm = byId<HTMLButtonElement>('btn-claim-delete-confirm');
 const btnClaimDeleteCancel = byId<HTMLButtonElement>('btn-claim-delete-cancel');
+const optClaimPublicEdit = byId<HTMLInputElement>('opt-claim-public-edit');
 const claimMemberForm = byId<HTMLFormElement>('claim-member-form');
 const inputClaimMember = byId<HTMLInputElement>('input-claim-member');
 const inputClaimRole = byId<HTMLSelectElement>('input-claim-role');
@@ -873,12 +883,17 @@ function drawClaimBox(cl: Claim): void {
   if (role === 'owner') {
     strokeColor = '#f59e0b';
     fillColor = 'rgba(245, 158, 11, 0.08)';
-    label = `★ ${cl.owner} (yours)`;
+    label = `★ ${cl.owner} (${cl.publicEdit ? 'yours · open' : 'yours'})`;
     dashed = false;
   } else if (role === 'admin' || role === 'editor') {
     strokeColor = '#10b981';
     fillColor = 'rgba(16, 185, 129, 0.08)';
-    label = `✓ ${cl.owner} (${role})`;
+    label = `✓ ${cl.owner} (${cl.publicEdit ? `${role} · open` : role})`;
+    dashed = false;
+  } else if (cl.publicEdit) {
+    strokeColor = '#0ea5e9';
+    fillColor = 'rgba(14, 165, 233, 0.07)';
+    label = `🔓 ${cl.owner} (open)`;
     dashed = false;
   }
 
@@ -2674,6 +2689,37 @@ function populateOverlayFromSelection(): boolean {
   return true;
 }
 
+function findKnownClaimByOwner(owner: string): Claim | null {
+  const key = normalizeUserKey(owner);
+  if (!key) return null;
+  if (ownedClaim && ownedClaim.ownerKey === key) return ownedClaim;
+  for (const cl of collabClaims) {
+    if (cl.ownerKey === key) return cl;
+  }
+  for (const cl of visibleClaims) {
+    if (cl.ownerKey === key) return cl;
+  }
+  return null;
+}
+
+function populateOverlayFromClaim(): boolean {
+  if (ownedClaim) {
+    inputOvTarget.value = `claim:${ownedClaim.owner}`;
+    inputOvW.value = String(Math.min(MAX_EXPORT_W, ownedClaim.width));
+    inputOvH.value = String(Math.min(MAX_EXPORT_H, ownedClaim.height));
+    inputOvAnchor.value = 'tl';
+    refreshOverlayURL();
+    return true;
+  }
+  const owner = state.username.trim();
+  inputOvTarget.value = owner ? `claim:${owner}` : 'claim';
+  inputOvW.value = String(MAX_CLAIM_W);
+  inputOvH.value = String(MAX_CLAIM_H);
+  inputOvAnchor.value = 'tl';
+  refreshOverlayURL();
+  return false;
+}
+
 function openOverlayFromSelection(): void {
   if (!populateOverlayFromSelection()) return;
   overlayDialog.showModal();
@@ -2690,7 +2736,7 @@ function refreshOverlayURL(): void {
 
   if (!target) {
     inputOvTarget.setAttribute('aria-invalid', 'true');
-    overlayError.textContent = 'Enter a #hashtag or 64-bit x,y coordinate.';
+    overlayError.textContent = 'Enter a #hashtag, 64-bit x,y coordinate, or claim:username.';
     overlayError.hidden = false;
     overlayDimsHint.textContent = '';
     return;
@@ -2712,15 +2758,76 @@ function refreshOverlayURL(): void {
 
   overlayError.hidden = true;
   const anchor: OverlayAnchor = inputOvAnchor.value === 'tl' ? 'tl' : 'center';
+  const bg = optOvTrans.checked ? 'transparent' : '#ffffff';
+  const fit = (inputOvFit.value as OverlayFit) || 'contain';
+  const cursors = optOvCursors.checked;
+  const hud = optOvHud.checked;
+
+  const claimTarget = parseClaimTarget(target);
+  if (claimTarget) {
+    const resolvedOwner = claimTarget.owner || state.username.trim();
+    const matched = resolvedOwner ? findKnownClaimByOwner(resolvedOwner) : null;
+    const useExactClaimBounds =
+      anchor === 'tl' &&
+      (matched ? w === matched.width && h === matched.height : w === MAX_CLAIM_W && h === MAX_CLAIM_H);
+
+    const built = buildOverlayURL(
+      window.location.origin,
+      useExactClaimBounds
+        ? {
+            target: resolvedOwner ? `claim:${resolvedOwner}` : 'claim',
+            bg,
+            fit,
+            cursors,
+            hud,
+          }
+        : {
+            target: resolvedOwner ? `claim:${resolvedOwner}` : 'claim',
+            viewW: w,
+            viewH: h,
+            bg,
+            fit,
+            anchor,
+            cursors,
+            hud,
+          }
+    );
+    inputOvUrl.value = built;
+    btnOvOpen.href = built;
+
+    if (matched) {
+      try {
+        const u = new URL(built);
+        const parsed = parseOverlayURL(u.pathname, u.search, u.hash);
+        const resolved = applyClaimBoundsToSpec(parsed, matched);
+        const endX = resolved.camX + BigInt(resolved.viewW - 1);
+        const endY = resolved.camY + BigInt(resolved.viewH - 1);
+        let hintText = `Claim (${matched.owner}): (${resolved.camX}, ${resolved.camY}) → (${endX}, ${endY}) · ${resolved.viewW}×${resolved.viewH} · auto-tracks updates`;
+        if (resolved.viewW < 400 && resolved.viewH < 300) {
+          const mult = Math.max(1, Math.min(8, Math.floor(Math.min(1280 / resolved.viewW, 720 / resolved.viewH))));
+          if (mult > 1) {
+            hintText += ` · OBS ${mult}×: ${resolved.viewW * mult}×${resolved.viewH * mult}`;
+          }
+        }
+        overlayDimsHint.textContent = hintText;
+      } catch {
+        overlayDimsHint.textContent = '';
+      }
+    } else {
+      overlayDimsHint.textContent = `Personal claim (${resolvedOwner || 'current user'}) · no claim found yet — will auto-appear once claimed`;
+    }
+    return;
+  }
+
   const built = buildOverlayURL(window.location.origin, {
     target,
     viewW: w,
     viewH: h,
-    bg: optOvTrans.checked ? 'transparent' : '#ffffff',
-    fit: (inputOvFit.value as OverlayFit) || 'contain',
+    bg,
+    fit,
     anchor,
-    cursors: optOvCursors.checked,
-    hud: optOvHud.checked,
+    cursors,
+    hud,
   });
   inputOvUrl.value = built;
   btnOvOpen.href = built;
@@ -2752,6 +2859,14 @@ byId<HTMLButtonElement>('btn-ov-viewport').addEventListener('click', populateOve
 byId<HTMLButtonElement>('btn-ov-selection').addEventListener('click', () => {
   if (!populateOverlayFromSelection()) {
     showToast('Draw a marquee selection first');
+  }
+});
+byId<HTMLButtonElement>('btn-ov-claim').addEventListener('click', async () => {
+  if (!ownedClaim) {
+    await fetchMyClaims();
+  }
+  if (!populateOverlayFromClaim()) {
+    showToast('No personal claim yet — URL will auto-track once you claim an area');
   }
 });
 byId<HTMLButtonElement>('btn-ov-select').addEventListener('click', () => {
@@ -2850,6 +2965,27 @@ function setClaimsError(msg: string): void {
   }
   claimsError.textContent = msg;
   claimsError.hidden = false;
+}
+
+async function setClaimPublicEdit(claimId: number, publicEdit: boolean): Promise<boolean> {
+  setClaimsError('');
+  try {
+    const res = await fetch(`/api/claims/${claimId}`, {
+      method: 'PATCH',
+      headers: claimHeaders(),
+      body: JSON.stringify({ publicEdit }),
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setClaimsError(data.error || 'Failed to update public editing');
+      return false;
+    }
+    await Promise.all([fetchMyClaims(), fetchVisibleClaims()]);
+    return true;
+  } catch {
+    setClaimsError('Request failed');
+    return false;
+  }
 }
 
 async function mutateClaimMember(claimId: number, username: string, role: string): Promise<boolean> {
@@ -2967,6 +3103,7 @@ function renderClaimsModal(): void {
     myClaimOwned.hidden = false;
     myClaimSize.textContent = `${ownedClaim.width}×${ownedClaim.height} px`;
     myClaimBounds.textContent = `(${ownedClaim.minX}, ${ownedClaim.minY}) → (${ownedClaim.maxX}, ${ownedClaim.maxY})`;
+    optClaimPublicEdit.checked = ownedClaim.publicEdit;
 
     claimMembersList.textContent = '';
     if (ownedClaim.members.length === 0) {
@@ -3025,7 +3162,11 @@ function renderClaimsModal(): void {
       const sizeHint = document.createElement('span');
       sizeHint.className = 'hint mono-readout';
       sizeHint.textContent = `${cl.width}×${cl.height}`;
-      titleSpan.append(ownerStrong, makeRoleBadge(myRole), sizeHint);
+      titleSpan.append(ownerStrong, makeRoleBadge(myRole));
+      if (cl.publicEdit) {
+        titleSpan.appendChild(makeRoleBadge('open'));
+      }
+      titleSpan.appendChild(sizeHint);
 
       const btns = document.createElement('div');
       btns.className = 'claim-actions-row';
@@ -3054,6 +3195,27 @@ function renderClaimsModal(): void {
       li.appendChild(top);
 
       if (myRole === 'admin') {
+        const pubLabel = document.createElement('label');
+        pubLabel.className = 'claim-public-toggle';
+        const pubCheck = document.createElement('input');
+        pubCheck.type = 'checkbox';
+        pubCheck.checked = cl.publicEdit;
+        pubCheck.addEventListener('change', async () => {
+          const desired = pubCheck.checked;
+          pubCheck.disabled = true;
+          const ok = await setClaimPublicEdit(cl.id, desired);
+          pubCheck.disabled = false;
+          if (!ok) {
+            pubCheck.checked = !desired;
+            return;
+          }
+          showToast(desired ? `Anyone can now edit ${cl.owner}'s claim` : `${cl.owner}'s claim restricted to collaborators`);
+        });
+        const pubText = document.createElement('span');
+        pubText.textContent = 'Allow anyone to edit this area';
+        pubLabel.append(pubCheck, pubText);
+        li.appendChild(pubLabel);
+
         const subForm = document.createElement('form');
         subForm.className = 'chat-form';
         const subInput = document.createElement('input');
@@ -3236,6 +3398,13 @@ btnClaimJump.addEventListener('click', () => {
   jumpToClaim(ownedClaim);
 });
 
+btnClaimOverlay.addEventListener('click', () => {
+  if (!ownedClaim) return;
+  claimsDialog.close();
+  populateOverlayFromClaim();
+  overlayDialog.showModal();
+});
+
 btnClaimDelete.addEventListener('click', () => {
   claimDeleteConfirmRow.hidden = false;
 });
@@ -3260,6 +3429,19 @@ btnClaimDeleteConfirm.addEventListener('click', async () => {
   } catch {
     setClaimsError('Remove claim request failed');
   }
+});
+
+optClaimPublicEdit.addEventListener('change', async () => {
+  if (!ownedClaim) return;
+  const desired = optClaimPublicEdit.checked;
+  optClaimPublicEdit.disabled = true;
+  const ok = await setClaimPublicEdit(ownedClaim.id, desired);
+  optClaimPublicEdit.disabled = false;
+  if (!ok) {
+    optClaimPublicEdit.checked = !desired;
+    return;
+  }
+  showToast(desired ? 'Anyone can now edit your claim' : 'Claim restricted to collaborators');
 });
 
 claimMemberForm.addEventListener('submit', async (e) => {

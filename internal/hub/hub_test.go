@@ -18,11 +18,12 @@ import (
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/protocol"
 	"github.com/mrpoundsign/pixelparty/internal/raster"
+	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 	"github.com/mrpoundsign/pixelparty/internal/world"
 )
 
-func setupHubServer(t *testing.T) (*Hub, *world.World, *httptest.Server) {
+func setupHubServerWithOpts(t *testing.T, opts ...Option) (*Hub, *world.World, *httptest.Server) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "hub.db"))
@@ -30,7 +31,7 @@ func setupHubServer(t *testing.T) (*Hub, *world.World, *httptest.Server) {
 		t.Fatal(err)
 	}
 	w := world.New(st, 64, time.Hour)
-	h := New(w, st)
+	h := New(w, st, opts...)
 	srv := httptest.NewServer(http.HandlerFunc(h.HandleWS))
 	t.Cleanup(func() {
 		srv.Close()
@@ -39,6 +40,10 @@ func setupHubServer(t *testing.T) (*Hub, *world.World, *httptest.Server) {
 		_ = st.Close()
 	})
 	return h, w, srv
+}
+
+func setupHubServer(t *testing.T) (*Hub, *world.World, *httptest.Server) {
+	return setupHubServerWithOpts(t)
 }
 
 func dialTestClient(t *testing.T, srv *httptest.Server, name string) *websocket.Conn {
@@ -422,6 +427,10 @@ func TestOverlayReadOnlyClient(t *testing.T) {
 	if px := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
 		t.Fatalf("pixel (10,10) mutated by read-only overlay: got %+v", px)
 	}
+
+	// Read-only overlay clients also receive OpClaimsChanged so claim-mode overlays auto-refresh.
+	h.BroadcastClaimsChanged()
+	waitForOp(t, ovConn, protocol.OpClaimsChanged, 2*time.Second)
 }
 
 func TestClaimsRBACEnforcement(t *testing.T) {
@@ -509,4 +518,216 @@ func TestClaimsRBACEnforcement(t *testing.T) {
 	h.BroadcastClaimsChanged()
 	waitForOp(t, cAlice, protocol.OpClaimsChanged, 2*time.Second)
 	waitForOp(t, cBob, protocol.OpClaimsChanged, 2*time.Second)
+
+	// Opening the claim to public editing allows Charlie to draw inside it; locking blocks Charlie again.
+	if _, err := cm.SetPublicEdit(context.Background(), cl.ID, "alice", true); err != nil {
+		t.Fatal(err)
+	}
+	pbPublic, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  18,
+		BaseY:  18,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 12, G: 34, B: 56}},
+	})
+	sendFrame(t, cCharlie, pbPublic)
+	waitForOp(t, cAlice, protocol.OpPixelBatchBroadcast, 2*time.Second)
+
+	if _, err := cm.SetPublicEdit(context.Background(), cl.ID, "alice", false); err != nil {
+		t.Fatal(err)
+	}
+	pbBlockedAgain, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  19,
+		BaseY:  19,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 255, G: 0, B: 0}},
+	})
+	sendFrame(t, cCharlie, pbBlockedAgain)
+	if _, err := protocol.DecodeError(waitForOp(t, cCharlie, protocol.OpError, 2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRateLimitConnectionsAndUpgrades(t *testing.T) {
+	cfg := ratelimit.DefaultConfig()
+	cfg.MaxConnsPerIP = 2
+	cfg.MaxConnsTotal = 3
+	cfg.WSUpgrade = ratelimit.Limit{Burst: 4, Rate: 0.01}
+
+	_, _, srv := setupHubServerWithOpts(t, WithRateLimits(cfg))
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	c1 := dialTestClient(t, srv, "u1")
+	c2 := dialTestClient(t, srv, "u2")
+
+	// 3rd concurrent connection from same IP must fail with 429.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, resp3, err3 := websocket.Dial(ctx, wsURL, nil)
+	cancel()
+	if err3 == nil || resp3 == nil || resp3.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 3rd per-IP conn, got err=%v resp=%+v", err3, resp3)
+	}
+
+	// Closing c1 frees the connection slot; 3rd upgrade succeeds (consume burst=4).
+	_ = c1.Close(websocket.StatusNormalClosure, "bye")
+	deadline := time.Now().Add(2 * time.Second)
+	var c3 *websocket.Conn
+	for time.Now().Before(deadline) {
+		ctxDial, cancelDial := context.WithTimeout(context.Background(), time.Second)
+		conn, _, err := websocket.Dial(ctxDial, wsURL, nil)
+		cancelDial()
+		if err == nil {
+			c3 = conn
+			t.Cleanup(func() { _ = c3.CloseNow() })
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if c3 == nil {
+		t.Fatal("expected connection slot to reopen after c1 closed")
+	}
+
+	// Close c2 so concurrency is 1, then hit WSUpgrade burst=4 -> 5th upgrade rejected with 429 + Retry-After.
+	_ = c2.Close(websocket.StatusNormalClosure, "bye")
+	_ = c3.Close(websocket.StatusNormalClosure, "bye")
+	ctx5, cancel5 := context.WithTimeout(context.Background(), 2*time.Second)
+	_, resp5, err5 := websocket.Dial(ctx5, wsURL, nil)
+	cancel5()
+	if err5 == nil || resp5 == nil || resp5.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on WSUpgrade burst exhaustion, got err=%v resp=%+v", err5, resp5)
+	}
+	if resp5.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 upgrade rejection")
+	}
+}
+
+func TestRateLimitDrawPixelBudgetAndPerIP(t *testing.T) {
+	cfg := ratelimit.DefaultConfig()
+	cfg.ClientDrawPixels = ratelimit.Limit{Burst: 500, Rate: 1}
+	cfg.IPDrawPixels = ratelimit.Limit{Burst: 700, Rate: 1}
+	cfg.ClientErrorNotice = ratelimit.Limit{Burst: 10, Rate: 10}
+
+	_, w, srv := setupHubServerWithOpts(t, WithRateLimits(cfg))
+
+	c1 := dialTestClient(t, srv, "drawer1")
+	c2 := dialTestClient(t, srv, "drawer2")
+	sendFrame(t, c1, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
+	sendFrame(t, c2, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
+	waitForOp(t, c1, protocol.OpChatHistory, 2*time.Second)
+	waitForOp(t, c2, protocol.OpChatHistory, 2*time.Second)
+
+	// 20x20 filled rect = 400 pixels -> succeeds on c1 (remaining client: 100, IP: 300).
+	r1, _ := protocol.EncodeShape(protocol.ShapeMsg{
+		Tool: uint8(raster.ToolRectFilled),
+		X0:   0, Y0: 0, X1: 19, Y1: 19,
+		R: 255, G: 0, B: 0, Size: 1,
+	})
+	sendFrame(t, c1, r1)
+	waitForOp(t, c2, protocol.OpShapeBroadcast, 2*time.Second)
+
+	// Second 20x20 filled rect on c1 exceeds ClientDrawPixels -> OpError, plus deferred resync of chunk (0,0) with only r1's red pixels.
+	r2, _ := protocol.EncodeShape(protocol.ShapeMsg{
+		Tool: uint8(raster.ToolRectFilled),
+		X0:   25, Y0: 25, X1: 44, Y1: 44,
+		R: 0, G: 255, B: 0, Size: 1,
+	})
+	sendFrame(t, c1, r2)
+	errMsg, err := protocol.DecodeError(waitForOp(t, c1, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(errMsg, "rate limit") {
+		t.Fatalf("expected drawing rate limit OpError on c1, got (%q, %v)", errMsg, err)
+	}
+	resync1 := waitForOp(t, c1, protocol.OpChunkPNG, 2*time.Second)
+	snap1, err := protocol.DecodeChunkPNG(resync1)
+	if err != nil || snap1.CX != 0 || snap1.CY != 0 {
+		t.Fatalf("expected resync OpChunkPNG for (0,0) on c1, got (%+v, %v)", snap1, err)
+	}
+	resyncImg, err := png.Decode(bytes.NewReader(snap1.PNG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px := color.RGBAModel.Convert(resyncImg.At(5, 5)).(color.RGBA); px != (color.RGBA{255, 0, 0, 255}) {
+		t.Fatalf("resync chunk pixel (5,5) = %+v, want red", px)
+	}
+	if px := color.RGBAModel.Convert(resyncImg.At(30, 30)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("resync chunk pixel (30,30) = %+v, want white", px)
+	}
+
+	// Second socket c2 from same IP has fresh client budget (500) but IP budget only has ~300 left -> 400px rect rejected + resynced.
+	r3, _ := protocol.EncodeShape(protocol.ShapeMsg{
+		Tool: uint8(raster.ToolRectFilled),
+		X0:   50, Y0: 50, X1: 69, Y1: 69,
+		R: 0, G: 0, B: 255, Size: 1,
+	})
+	sendFrame(t, c2, r3)
+	errMsg2, err := protocol.DecodeError(waitForOp(t, c2, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(errMsg2, "rate limit") {
+		t.Fatalf("expected IP drawing rate limit OpError on c2, got (%q, %v)", errMsg2, err)
+	}
+	resync2 := waitForOp(t, c2, protocol.OpChunkPNG, 2*time.Second)
+	snap2, err := protocol.DecodeChunkPNG(resync2)
+	if err != nil || snap2.CX != 0 || snap2.CY != 0 {
+		t.Fatalf("expected resync OpChunkPNG for (0,0) on c2, got (%+v, %v)", snap2, err)
+	}
+
+	// Verify (30,30) and (55,55) remained white.
+	pngBytes, err := w.ExportPNG(context.Background(), 30, 30, 30, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("rate-limited rect mutated pixel (30,30): %+v", px)
+	}
+	if px := color.RGBAModel.Convert(img.At(25, 25)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("IP rate-limited rect mutated pixel (55,55): %+v", px)
+	}
+}
+
+func TestRateLimitChatViewportAndHello(t *testing.T) {
+	cfg := ratelimit.DefaultConfig()
+	cfg.ClientChat = ratelimit.Limit{Burst: 1, Rate: 0.01}
+	cfg.ClientViewport = ratelimit.Limit{Burst: 2, Rate: 0.01}
+	cfg.ClientHello = ratelimit.Limit{Burst: 2, Rate: 0.01} // dialTestClient sends 1 hello
+	cfg.ClientErrorNotice = ratelimit.Limit{Burst: 10, Rate: 10}
+
+	_, _, srv := setupHubServerWithOpts(t, WithRateLimits(cfg))
+
+	c := dialTestClient(t, srv, "alice")
+	cPeer := dialTestClient(t, srv, "bob")
+
+	// Viewport burst=2: 1st and 2nd succeed; 3rd triggers OpError.
+	sendFrame(t, cPeer, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
+	waitForOp(t, cPeer, protocol.OpChatHistory, 2*time.Second)
+
+	sendFrame(t, c, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
+	waitForOp(t, c, protocol.OpChatHistory, 2*time.Second)
+	sendFrame(t, c, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 10, CamY: 0, ViewW: 200, ViewH: 200}))
+	sendFrame(t, c, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 20, CamY: 0, ViewW: 200, ViewH: 200}))
+	vpErr, err := protocol.DecodeError(waitForOp(t, c, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(vpErr, "viewport") {
+		t.Fatalf("expected viewport rate limit error, got (%q, %v)", vpErr, err)
+	}
+
+	// Chat burst=1: 1st succeeds, 2nd triggers OpError and is not broadcast to cPeer.
+	ch1, _ := protocol.EncodeChatSend("first message")
+	ch2, _ := protocol.EncodeChatSend("spam message")
+	sendFrame(t, c, ch1)
+	waitForOp(t, cPeer, protocol.OpChatMsg, 2*time.Second)
+	sendFrame(t, c, ch2)
+	chatErr, err := protocol.DecodeError(waitForOp(t, c, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(chatErr, "chat") {
+		t.Fatalf("expected chat rate limit error, got (%q, %v)", chatErr, err)
+	}
+	assertNoOp(t, cPeer, protocol.OpChatMsg, 100*time.Millisecond)
+
+	// Hello burst=2 (1 already used during dialTestClient): next succeeds, following triggers OpError.
+	h1, _ := protocol.EncodeHello("alice2")
+	h2, _ := protocol.EncodeHello("alice3")
+	sendFrame(t, c, h1)
+	waitForOp(t, c, protocol.OpWelcome, 2*time.Second)
+	sendFrame(t, c, h2)
+	helloErr, err := protocol.DecodeError(waitForOp(t, c, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(helloErr, "username") {
+		t.Fatalf("expected hello rate limit error, got (%q, %v)", helloErr, err)
+	}
 }

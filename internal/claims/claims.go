@@ -41,16 +41,17 @@ type Member struct {
 }
 
 type Claim struct {
-	ID        int64
-	OwnerKey  string
-	OwnerName string
-	MinX      int64
-	MinY      int64
-	MaxX      int64
-	MaxY      int64
-	CreatedAt int64
-	UpdatedAt int64
-	Members   []Member
+	ID         int64
+	OwnerKey   string
+	OwnerName  string
+	MinX       int64
+	MinY       int64
+	MaxX       int64
+	MaxY       int64
+	PublicEdit bool
+	CreatedAt  int64
+	UpdatedAt  int64
+	Members    []Member
 }
 
 func (c *Claim) RoleFor(userKey string) string {
@@ -69,6 +70,12 @@ func (c *Claim) RoleFor(userKey string) string {
 }
 
 func (c *Claim) CanDraw(userKey string) bool {
+	if c == nil {
+		return false
+	}
+	if c.PublicEdit {
+		return true
+	}
 	r := c.RoleFor(userKey)
 	return r == RoleOwner || r == RoleAdmin || r == RoleEditor
 }
@@ -141,16 +148,17 @@ func New(ctx context.Context, st *store.Store) (*Manager, error) {
 	}
 	for _, r := range recs {
 		cl := &Claim{
-			ID:        r.ID,
-			OwnerKey:  r.OwnerKey,
-			OwnerName: r.OwnerName,
-			MinX:      r.MinX,
-			MinY:      r.MinY,
-			MaxX:      r.MaxX,
-			MaxY:      r.MaxY,
-			CreatedAt: r.CreatedAt,
-			UpdatedAt: r.UpdatedAt,
-			Members:   memberMap[r.ID],
+			ID:         r.ID,
+			OwnerKey:   r.OwnerKey,
+			OwnerName:  r.OwnerName,
+			MinX:       r.MinX,
+			MinY:       r.MinY,
+			MaxX:       r.MaxX,
+			MaxY:       r.MaxY,
+			PublicEdit: r.PublicEdit,
+			CreatedAt:  r.CreatedAt,
+			UpdatedAt:  r.UpdatedAt,
+			Members:    memberMap[r.ID],
 		}
 		if r.ID >= m.nextID {
 			m.nextID = r.ID + 1
@@ -332,6 +340,37 @@ func (m *Manager) Delete(ctx context.Context, id int64, rawCaller string) error 
 	}
 	m.unindexClaimLocked(cl)
 	return nil
+}
+
+// SetPublicEdit toggles whether anyone (not just collaborators) can draw inside a claim.
+// Owners and admins may update this setting.
+func (m *Manager) SetPublicEdit(ctx context.Context, claimID int64, rawCaller string, publicEdit bool) (*Claim, error) {
+	_, callerKey := NormalizeUser(rawCaller)
+	if callerKey == "" {
+		return nil, ErrForbidden
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cl, ok := m.byID[claimID]
+	if !ok {
+		return nil, store.ErrClaimNotFound
+	}
+	callerRole := cl.RoleFor(callerKey)
+	if callerRole != RoleOwner && callerRole != RoleAdmin {
+		return nil, ErrForbidden
+	}
+
+	now := time.Now().Unix()
+	if m.store != nil {
+		if err := m.store.UpdateClaimPublicEdit(ctx, claimID, publicEdit, now); err != nil {
+			return nil, err
+		}
+	}
+	cl.PublicEdit = publicEdit
+	cl.UpdatedAt = now
+	return cl.clone(), nil
 }
 
 // SetMember grants or updates an RBAC role (admin or editor) on a claim.

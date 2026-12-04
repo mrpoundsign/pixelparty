@@ -12,9 +12,20 @@ import (
 	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/hub"
+	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 	"github.com/mrpoundsign/pixelparty/internal/world"
 )
+
+// Option configures Server behavior.
+type Option func(*Server)
+
+// WithRateLimits overrides the default HTTP rate limiting configuration.
+func WithRateLimits(cfg ratelimit.Config) Option {
+	return func(s *Server) {
+		s.rlCfg = cfg
+	}
+}
 
 type Server struct {
 	world  *world.World
@@ -23,9 +34,16 @@ type Server struct {
 	claims *claims.Manager
 	static fs.FS
 	mux    *http.ServeMux
+
+	rlCfg         ratelimit.Config
+	exportLimiter *ratelimit.KeyedLimiter
+	writeLimiter  *ratelimit.KeyedLimiter
+	readLimiter   *ratelimit.KeyedLimiter
+	staticLimiter *ratelimit.KeyedLimiter
+	exportSem     chan struct{}
 }
 
-func New(w *world.World, h *hub.Hub, st *store.Store, cm *claims.Manager, staticFS fs.FS) http.Handler {
+func New(w *world.World, h *hub.Hub, st *store.Store, cm *claims.Manager, staticFS fs.FS, opts ...Option) http.Handler {
 	s := &Server{
 		world:  w,
 		hub:    h,
@@ -33,29 +51,67 @@ func New(w *world.World, h *hub.Hub, st *store.Store, cm *claims.Manager, static
 		claims: cm,
 		static: staticFS,
 		mux:    http.NewServeMux(),
+		rlCfg:  ratelimit.DefaultConfig(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if !s.rlCfg.Disabled {
+		s.exportLimiter = ratelimit.NewKeyedLimiter(s.rlCfg.HTTPExport, s.rlCfg.IdleTTL, s.rlCfg.MaxTrackedIPs, nil)
+		s.writeLimiter = ratelimit.NewKeyedLimiter(s.rlCfg.HTTPWrite, s.rlCfg.IdleTTL, s.rlCfg.MaxTrackedIPs, nil)
+		s.readLimiter = ratelimit.NewKeyedLimiter(s.rlCfg.HTTPRead, s.rlCfg.IdleTTL, s.rlCfg.MaxTrackedIPs, nil)
+		s.staticLimiter = ratelimit.NewKeyedLimiter(s.rlCfg.HTTPStatic, s.rlCfg.IdleTTL, s.rlCfg.MaxTrackedIPs, nil)
+		if s.rlCfg.MaxConcurrentExports > 0 {
+			s.exportSem = make(chan struct{}, s.rlCfg.MaxConcurrentExports)
+		}
 	}
 	s.routes()
 	return withSecurityHeaders(s.mux)
 }
 
+func (s *Server) checkLimit(w http.ResponseWriter, r *http.Request, lim *ratelimit.KeyedLimiter) bool {
+	if s.rlCfg.Disabled || lim == nil {
+		return true
+	}
+	ip := ratelimit.ClientIP(r, s.rlCfg.TrustProxy)
+	if ok, retry := lim.Allow(ip); !ok {
+		w.Header().Set("Retry-After", ratelimit.RetryAfterSeconds(retry))
+		writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded; please retry shortly")
+		return false
+	}
+	return true
+}
+
+func (s *Server) limit(lim *ratelimit.KeyedLimiter, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkLimit(w, r, lim) {
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /ws", s.hub.HandleWS)
-	s.mux.HandleFunc("GET /api/chunk", s.handleChunk)
-	s.mux.HandleFunc("GET /api/export", s.handleExport)
+	s.mux.HandleFunc("GET /api/chunk", s.limit(s.readLimiter, s.handleChunk))
+	s.mux.HandleFunc("GET /api/export", s.limit(s.exportLimiter, s.handleExport))
 	s.mux.HandleFunc("GET /api/bookmark", s.handleBookmark)
-	s.mux.HandleFunc("GET /api/bookmarks", s.handleBookmarks)
-	s.mux.HandleFunc("GET /api/claims", s.handleClaimsGet)
-	s.mux.HandleFunc("GET /api/claims/search", s.handleClaimsSearch)
-	s.mux.HandleFunc("POST /api/claims", s.handleClaimsCreate)
-	s.mux.HandleFunc("DELETE /api/claims/{id}", s.handleClaimsDelete)
-	s.mux.HandleFunc("PUT /api/claims/{id}/members", s.handleClaimMemberSet)
-	s.mux.HandleFunc("DELETE /api/claims/{id}/members/{username}", s.handleClaimMemberDelete)
+	s.mux.HandleFunc("GET /api/bookmarks", s.limit(s.readLimiter, s.handleBookmarks))
+	s.mux.HandleFunc("GET /api/claims", s.limit(s.readLimiter, s.handleClaimsGet))
+	s.mux.HandleFunc("GET /api/claims/search", s.limit(s.readLimiter, s.handleClaimsSearch))
+	s.mux.HandleFunc("POST /api/claims", s.limit(s.writeLimiter, s.handleClaimsCreate))
+	s.mux.HandleFunc("PATCH /api/claims/{id}", s.limit(s.writeLimiter, s.handleClaimsUpdate))
+	s.mux.HandleFunc("DELETE /api/claims/{id}", s.limit(s.writeLimiter, s.handleClaimsDelete))
+	s.mux.HandleFunc("PUT /api/claims/{id}/members", s.limit(s.writeLimiter, s.handleClaimMemberSet))
+	s.mux.HandleFunc("DELETE /api/claims/{id}/members/{username}", s.limit(s.writeLimiter, s.handleClaimMemberDelete))
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
-	s.mux.HandleFunc("GET /overlay", s.handleOverlayPage)
-	s.mux.HandleFunc("GET /overlay/{rest...}", s.handleOverlayPage)
+	s.mux.HandleFunc("GET /overlay", s.limit(s.staticLimiter, s.handleOverlayPage))
+	s.mux.HandleFunc("GET /overlay/{rest...}", s.limit(s.staticLimiter, s.handleOverlayPage))
 	if s.static != nil {
 		fileSrv := http.FileServerFS(s.static)
-		s.mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mux.Handle("GET /", s.limit(s.staticLimiter, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-cache")
 			fileSrv.ServeHTTP(w, r)
 		}))
@@ -124,6 +180,17 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.exportSem != nil {
+		select {
+		case s.exportSem <- struct{}{}:
+			defer func() { <-s.exportSem }()
+		default:
+			w.Header().Set("Retry-After", "2")
+			writeJSONError(w, http.StatusTooManyRequests, "too many concurrent exports; please retry shortly")
+			return
+		}
+	}
+
 	pngBytes, err := s.world.ExportPNG(r.Context(), x, y, width, height)
 	if err != nil {
 		if errors.Is(err, world.ErrInvalidExportBounds) {
@@ -147,6 +214,15 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBookmark(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if q.Get("visit") == "1" {
+		if !s.checkLimit(w, r, s.writeLimiter) {
+			return
+		}
+	} else {
+		if !s.checkLimit(w, r, s.readLimiter) {
+			return
+		}
+	}
 	tag, x, y, ok := coord.HashBookmark(q.Get("tag"))
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "invalid bookmark tag")
@@ -226,17 +302,18 @@ type claimMemberDTO struct {
 }
 
 type claimDTO struct {
-	ID        int64            `json:"id"`
-	Owner     string           `json:"owner"`
-	OwnerKey  string           `json:"ownerKey"`
-	MinX      string           `json:"minX"`
-	MinY      string           `json:"minY"`
-	MaxX      string           `json:"maxX"`
-	MaxY      string           `json:"maxY"`
-	Width     int64            `json:"width"`
-	Height    int64            `json:"height"`
-	CreatedAt int64            `json:"createdAt"`
-	Members   []claimMemberDTO `json:"members"`
+	ID         int64            `json:"id"`
+	Owner      string           `json:"owner"`
+	OwnerKey   string           `json:"ownerKey"`
+	MinX       string           `json:"minX"`
+	MinY       string           `json:"minY"`
+	MaxX       string           `json:"maxX"`
+	MaxY       string           `json:"maxY"`
+	Width      int64            `json:"width"`
+	Height     int64            `json:"height"`
+	PublicEdit bool             `json:"publicEdit"`
+	CreatedAt  int64            `json:"createdAt"`
+	Members    []claimMemberDTO `json:"members"`
 }
 
 func toClaimDTO(c *claims.Claim) *claimDTO {
@@ -251,17 +328,18 @@ func toClaimDTO(c *claims.Claim) *claimDTO {
 		}
 	}
 	return &claimDTO{
-		ID:        c.ID,
-		Owner:     c.OwnerName,
-		OwnerKey:  c.OwnerKey,
-		MinX:      strconv.FormatInt(c.MinX, 10),
-		MinY:      strconv.FormatInt(c.MinY, 10),
-		MaxX:      strconv.FormatInt(c.MaxX, 10),
-		MaxY:      strconv.FormatInt(c.MaxY, 10),
-		Width:     int64(uint64(c.MaxX-c.MinX) + 1),
-		Height:    int64(uint64(c.MaxY-c.MinY) + 1),
-		CreatedAt: c.CreatedAt,
-		Members:   members,
+		ID:         c.ID,
+		Owner:      c.OwnerName,
+		OwnerKey:   c.OwnerKey,
+		MinX:       strconv.FormatInt(c.MinX, 10),
+		MinY:       strconv.FormatInt(c.MinY, 10),
+		MaxX:       strconv.FormatInt(c.MaxX, 10),
+		MaxY:       strconv.FormatInt(c.MaxY, 10),
+		Width:      int64(uint64(c.MaxX-c.MinX) + 1),
+		Height:     int64(uint64(c.MaxY-c.MinY) + 1),
+		PublicEdit: c.PublicEdit,
+		CreatedAt:  c.CreatedAt,
+		Members:    members,
 	}
 }
 
@@ -304,11 +382,21 @@ func writeClaimError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleClaimsGet(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	if s.claims == nil {
-		writeJSON(w, http.StatusOK, []claimDTO{})
+		switch {
+		case q.Has("owner"):
+			writeJSON(w, http.StatusOK, map[string]any{"claim": nil})
+		case q.Get("mine") == "1":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"owned":         nil,
+				"collaborating": []claimDTO{},
+			})
+		default:
+			writeJSON(w, http.StatusOK, []claimDTO{})
+		}
 		return
 	}
-	q := r.URL.Query()
 	if q.Get("mine") == "1" {
 		user := callerUsername(r)
 		owned, collab := s.claims.ForUser(user)
@@ -316,6 +404,16 @@ func (s *Server) handleClaimsGet(w http.ResponseWriter, r *http.Request) {
 			"owned":         toClaimDTO(owned),
 			"collaborating": toClaimDTOList(collab),
 		})
+		return
+	}
+	if q.Has("owner") {
+		owner := strings.TrimSpace(q.Get("owner"))
+		if owner == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"claim": nil})
+			return
+		}
+		owned, _ := s.claims.ForUser(owner)
+		writeJSON(w, http.StatusOK, map[string]any{"claim": toClaimDTO(owned)})
 		return
 	}
 
@@ -397,6 +495,35 @@ func (s *Server) handleClaimsCreate(w http.ResponseWriter, r *http.Request) {
 		s.hub.BroadcastClaimsChanged()
 	}
 	writeJSON(w, http.StatusCreated, toClaimDTO(cl))
+}
+
+func (s *Server) handleClaimsUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.claims == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "claims unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid claim id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		PublicEdit *bool `json:"publicEdit"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.PublicEdit == nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	cl, err := s.claims.SetPublicEdit(r.Context(), id, callerUsername(r), *req.PublicEdit)
+	if err != nil {
+		writeClaimError(w, err)
+		return
+	}
+	if s.hub != nil {
+		s.hub.BroadcastClaimsChanged()
+	}
+	writeJSON(w, http.StatusOK, toClaimDTO(cl))
 }
 
 func (s *Server) handleClaimsDelete(w http.ResponseWriter, r *http.Request) {

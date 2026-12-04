@@ -952,6 +952,49 @@ function parseCoordsToken(raw) {
     y: clampWorld(BigInt(ys))
   };
 }
+function parseClaimTarget(raw) {
+  const decoded = safeDecode(raw).trim();
+  if (!decoded || decoded.startsWith("#")) return null;
+  if (decoded.toLowerCase() === "claim") {
+    return { owner: "" };
+  }
+  const m = /^claim:(.*)$/i.exec(decoded);
+  if (!m) return null;
+  return { owner: m[1].trim() };
+}
+function applyClaimBoundsToSpec(spec, claim) {
+  const claimW = clampOverlayDim(claim.width, MAX_EXPORT_W);
+  const claimH = clampOverlayDim(claim.height, MAX_EXPORT_H);
+  const viewW = spec.hasExplicitDims ? spec.viewW : claimW;
+  const viewH = spec.hasExplicitDims ? spec.viewH : claimH;
+  const anchor = spec.hasExplicitAnchor ? spec.anchor : spec.hasExplicitDims ? "center" : "tl";
+  let targetX;
+  let targetY;
+  let rawCamX;
+  let rawCamY;
+  if (anchor === "tl") {
+    targetX = claim.minX;
+    targetY = claim.minY;
+    rawCamX = claim.minX;
+    rawCamY = claim.minY;
+  } else {
+    targetX = claim.minX + BigInt(Math.floor(claimW / 2));
+    targetY = claim.minY + BigInt(Math.floor(claimH / 2));
+    rawCamX = targetX - BigInt(Math.floor(viewW / 2));
+    rawCamY = targetY - BigInt(Math.floor(viewH / 2));
+  }
+  return {
+    ...spec,
+    claimOwner: claim.owner,
+    targetX,
+    targetY,
+    camX: clampCamCoord(rawCamX, viewW),
+    camY: clampCamCoord(rawCamY, viewH),
+    viewW,
+    viewH,
+    anchor
+  };
+}
 function parseTargetToken(raw) {
   const cleaned = safeDecode(raw).trim().replace(/^#+/, "").trim();
   if (!cleaned || cleaned.toLowerCase() === "origin") {
@@ -1025,6 +1068,7 @@ function parseOverlayURL(pathname, search, hash) {
   const params = new URLSearchParams(search);
   let dims = null;
   let target = null;
+  let claimOwner = null;
   let defaultAnchor = "center";
   const qRect = params.get("rect");
   const range = (qRect ? parseRangeToken(qRect) : null) ?? (pathSegs.length >= 1 ? parseRangeToken(pathSegs[0]) : null) ?? (hashSegs.length >= 1 ? parseRangeToken(hashSegs[0]) : null);
@@ -1045,41 +1089,89 @@ function parseOverlayURL(pathname, search, hash) {
     const qv = params.get("v") ?? params.get("view") ?? params.get("viewport");
     if (qv) dims = parseViewportToken(qv);
   }
-  if (!dims && pathSegs.length >= 2) {
-    dims = parseViewportToken(pathSegs[1]);
+  const parseClaimFromSegments = (segs) => {
+    if (segs.length === 0) return;
+    if (segs[0].toLowerCase() === "claim") {
+      if (segs.length === 1) {
+        claimOwner = "";
+        return;
+      }
+      const maybeDims = parseViewportToken(segs[1]);
+      if (maybeDims !== null) {
+        claimOwner = "";
+        if (!dims) dims = maybeDims;
+      } else {
+        claimOwner = segs[1];
+        if (segs.length >= 3 && !dims) {
+          dims = parseViewportToken(segs[2]);
+        }
+      }
+      return;
+    }
+    const parsed = parseClaimTarget(segs[0]);
+    if (parsed) {
+      claimOwner = parsed.owner;
+      if (segs.length >= 2 && !dims) {
+        dims = parseViewportToken(segs[1]);
+      }
+    }
+  };
+  if (!range) {
+    if (params.has("claim")) {
+      claimOwner = (params.get("claim") ?? "").trim();
+    }
+    if (claimOwner === null) {
+      parseClaimFromSegments(pathSegs);
+    }
+    if (claimOwner === null) {
+      parseClaimFromSegments(hashSegs);
+    }
   }
-  if (!dims && pathSegs.length === 1) {
-    dims = parseViewportToken(pathSegs[0]);
+  if (claimOwner === null) {
+    if (!dims && pathSegs.length >= 2) {
+      dims = parseViewportToken(pathSegs[1]);
+    }
+    if (!dims && pathSegs.length === 1) {
+      dims = parseViewportToken(pathSegs[0]);
+    }
+    if (!dims && hashSegs.length >= 2) {
+      dims = parseViewportToken(hashSegs[1]);
+    }
+  } else {
+    defaultAnchor = dims !== null ? "center" : "tl";
   }
-  if (!dims && hashSegs.length >= 2) {
-    dims = parseViewportToken(hashSegs[1]);
-  }
+  const hasExplicitDims = dims !== null;
   const viewW = dims ? dims.w : DEFAULT_OVERLAY_W;
   const viewH = dims ? dims.h : DEFAULT_OVERLAY_H;
-  const qx = params.get("x");
-  const qy = params.get("y");
-  if (!target && qx !== null && qy !== null && /^-?\d+$/.test(qx.trim()) && /^-?\d+$/.test(qy.trim())) {
-    target = {
-      x: clampWorld(BigInt(qx.trim())),
-      y: clampWorld(BigInt(qy.trim())),
-      tag: "",
-      isOrigin: false
-    };
-  }
-  if (!target) {
-    const qTag = params.get("tag");
-    if (qTag) target = parseTargetToken(qTag);
-  }
-  if (!target && pathSegs.length >= 1 && parseViewportToken(pathSegs[0]) === null) {
-    target = parseTargetToken(pathSegs[0]);
-  }
-  if (!target && hashSegs.length >= 1) {
-    target = parseTargetToken(hashSegs[0]);
-  }
-  if (!target) {
-    target = { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+  if (claimOwner !== null) {
+    target = { x: 0n, y: 0n, tag: "", isOrigin: false };
+  } else {
+    const qx = params.get("x");
+    const qy = params.get("y");
+    if (!target && qx !== null && qy !== null && /^-?\d+$/.test(qx.trim()) && /^-?\d+$/.test(qy.trim())) {
+      target = {
+        x: clampWorld(BigInt(qx.trim())),
+        y: clampWorld(BigInt(qy.trim())),
+        tag: "",
+        isOrigin: false
+      };
+    }
+    if (!target) {
+      const qTag = params.get("tag");
+      if (qTag) target = parseTargetToken(qTag);
+    }
+    if (!target && pathSegs.length >= 1 && parseViewportToken(pathSegs[0]) === null) {
+      target = parseTargetToken(pathSegs[0]);
+    }
+    if (!target && hashSegs.length >= 1) {
+      target = parseTargetToken(hashSegs[0]);
+    }
+    if (!target) {
+      target = { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+    }
   }
   const rawAnchor = params.get("anchor")?.trim().toLowerCase();
+  const hasExplicitAnchor = rawAnchor === "tl" || rawAnchor === "center";
   const anchor = rawAnchor === "tl" ? "tl" : rawAnchor === "center" ? "center" : defaultAnchor;
   const rawCamX = anchor === "tl" ? target.x : target.x - BigInt(Math.floor(viewW / 2));
   const rawCamY = anchor === "tl" ? target.y : target.y - BigInt(Math.floor(viewH / 2));
@@ -1096,6 +1188,9 @@ function parseOverlayURL(pathname, search, hash) {
     viewH,
     tag: target.tag,
     isOrigin: target.isOrigin,
+    claimOwner,
+    hasExplicitDims,
+    hasExplicitAnchor,
     anchor,
     bg,
     fit,
@@ -1104,19 +1199,33 @@ function parseOverlayURL(pathname, search, hash) {
   };
 }
 function buildOverlayURL(origin, opts) {
-  const parsedTarget = parseTargetToken(opts.target) ?? { x: 0n, y: 0n, tag: "origin", isOrigin: true };
-  const w = clampOverlayDim(opts.viewW, MAX_EXPORT_W);
-  const h = clampOverlayDim(opts.viewH, MAX_EXPORT_H);
-  const targetSeg = parsedTarget.tag && !parsedTarget.isOrigin ? encodeURIComponent(parsedTarget.tag) : `${parsedTarget.x},${parsedTarget.y}`;
+  const baseOrigin = origin.replace(/\/+$/, "");
   const q = new URLSearchParams();
   const bg = parseBgParam(opts.bg ?? "#ffffff");
   if (bg !== "#ffffff") q.set("bg", bg);
   if (opts.fit && opts.fit !== "contain") q.set("fit", opts.fit);
-  if (opts.anchor && opts.anchor !== "center") q.set("anchor", opts.anchor);
   if (opts.cursors) q.set("cursors", "1");
   if (opts.hud) q.set("hud", "1");
+  const claim = parseClaimTarget(opts.target);
+  if (claim) {
+    const targetPath = claim.owner ? `claim/${encodeURIComponent(claim.owner)}` : "claim";
+    if (opts.viewW !== void 0 && opts.viewH !== void 0) {
+      const w2 = clampOverlayDim(opts.viewW, MAX_EXPORT_W);
+      const h2 = clampOverlayDim(opts.viewH, MAX_EXPORT_H);
+      if (opts.anchor && opts.anchor !== "center") q.set("anchor", opts.anchor);
+      const query3 = q.toString();
+      return `${baseOrigin}/overlay/${targetPath}/${w2}x${h2}${query3 ? `?${query3}` : ""}`;
+    }
+    if (opts.anchor && opts.anchor !== "tl") q.set("anchor", opts.anchor);
+    const query2 = q.toString();
+    return `${baseOrigin}/overlay/${targetPath}${query2 ? `?${query2}` : ""}`;
+  }
+  const parsedTarget = parseTargetToken(opts.target) ?? { x: 0n, y: 0n, tag: "origin", isOrigin: true };
+  const w = clampOverlayDim(opts.viewW ?? DEFAULT_OVERLAY_W, MAX_EXPORT_W);
+  const h = clampOverlayDim(opts.viewH ?? DEFAULT_OVERLAY_H, MAX_EXPORT_H);
+  const targetSeg = parsedTarget.tag && !parsedTarget.isOrigin ? encodeURIComponent(parsedTarget.tag) : `${parsedTarget.x},${parsedTarget.y}`;
+  if (opts.anchor && opts.anchor !== "center") q.set("anchor", opts.anchor);
   const query = q.toString();
-  const baseOrigin = origin.replace(/\/+$/, "");
   return `${baseOrigin}/overlay/${targetSeg}/${w}x${h}${query ? `?${query}` : ""}`;
 }
 
@@ -1135,6 +1244,7 @@ function parseClaimDTO(dto) {
     maxY: BigInt(dto.maxY),
     width: dto.width,
     height: dto.height,
+    publicEdit: Boolean(dto.publicEdit),
     createdAt: dto.createdAt,
     members: (dto.members ?? []).map((m) => ({
       username: m.username,
@@ -1153,6 +1263,7 @@ function claimRoleForUser(claim, username) {
   return "viewer";
 }
 function canUserDrawInClaim(claim, username) {
+  if (claim.publicEdit) return true;
   const role = claimRoleForUser(claim, username);
   return role === "owner" || role === "admin" || role === "editor";
 }
@@ -1367,10 +1478,12 @@ var btnClaimCreate = byId("btn-claim-create");
 var myClaimSize = byId("my-claim-size");
 var myClaimBounds = byId("my-claim-bounds");
 var btnClaimJump = byId("btn-claim-jump");
+var btnClaimOverlay = byId("btn-claim-overlay");
 var btnClaimDelete = byId("btn-claim-delete");
 var claimDeleteConfirmRow = byId("claim-delete-confirm-row");
 var btnClaimDeleteConfirm = byId("btn-claim-delete-confirm");
 var btnClaimDeleteCancel = byId("btn-claim-delete-cancel");
+var optClaimPublicEdit = byId("opt-claim-public-edit");
 var claimMemberForm = byId("claim-member-form");
 var inputClaimMember = byId("input-claim-member");
 var inputClaimRole = byId("input-claim-role");
@@ -1867,12 +1980,17 @@ function drawClaimBox(cl) {
   if (role === "owner") {
     strokeColor = "#f59e0b";
     fillColor = "rgba(245, 158, 11, 0.08)";
-    label = `\u2605 ${cl.owner} (yours)`;
+    label = `\u2605 ${cl.owner} (${cl.publicEdit ? "yours \xB7 open" : "yours"})`;
     dashed = false;
   } else if (role === "admin" || role === "editor") {
     strokeColor = "#10b981";
     fillColor = "rgba(16, 185, 129, 0.08)";
-    label = `\u2713 ${cl.owner} (${role})`;
+    label = `\u2713 ${cl.owner} (${cl.publicEdit ? `${role} \xB7 open` : role})`;
+    dashed = false;
+  } else if (cl.publicEdit) {
+    strokeColor = "#0ea5e9";
+    fillColor = "rgba(14, 165, 233, 0.07)";
+    label = `\u{1F513} ${cl.owner} (open)`;
     dashed = false;
   }
   const z = currentZoom();
@@ -3483,6 +3601,35 @@ function populateOverlayFromSelection() {
   refreshOverlayURL();
   return true;
 }
+function findKnownClaimByOwner(owner) {
+  const key = normalizeUserKey(owner);
+  if (!key) return null;
+  if (ownedClaim && ownedClaim.ownerKey === key) return ownedClaim;
+  for (const cl of collabClaims) {
+    if (cl.ownerKey === key) return cl;
+  }
+  for (const cl of visibleClaims) {
+    if (cl.ownerKey === key) return cl;
+  }
+  return null;
+}
+function populateOverlayFromClaim() {
+  if (ownedClaim) {
+    inputOvTarget.value = `claim:${ownedClaim.owner}`;
+    inputOvW.value = String(Math.min(MAX_EXPORT_W, ownedClaim.width));
+    inputOvH.value = String(Math.min(MAX_EXPORT_H, ownedClaim.height));
+    inputOvAnchor.value = "tl";
+    refreshOverlayURL();
+    return true;
+  }
+  const owner = state.username.trim();
+  inputOvTarget.value = owner ? `claim:${owner}` : "claim";
+  inputOvW.value = String(MAX_CLAIM_W);
+  inputOvH.value = String(MAX_CLAIM_H);
+  inputOvAnchor.value = "tl";
+  refreshOverlayURL();
+  return false;
+}
 function openOverlayFromSelection() {
   if (!populateOverlayFromSelection()) return;
   overlayDialog.showModal();
@@ -3496,7 +3643,7 @@ function refreshOverlayURL() {
   inputOvH.removeAttribute("aria-invalid");
   if (!target) {
     inputOvTarget.setAttribute("aria-invalid", "true");
-    overlayError.textContent = "Enter a #hashtag or 64-bit x,y coordinate.";
+    overlayError.textContent = "Enter a #hashtag, 64-bit x,y coordinate, or claim:username.";
     overlayError.hidden = false;
     overlayDimsHint.textContent = "";
     return;
@@ -3517,15 +3664,68 @@ function refreshOverlayURL() {
   }
   overlayError.hidden = true;
   const anchor = inputOvAnchor.value === "tl" ? "tl" : "center";
+  const bg = optOvTrans.checked ? "transparent" : "#ffffff";
+  const fit = inputOvFit.value || "contain";
+  const cursors = optOvCursors.checked;
+  const hud = optOvHud.checked;
+  const claimTarget = parseClaimTarget(target);
+  if (claimTarget) {
+    const resolvedOwner = claimTarget.owner || state.username.trim();
+    const matched = resolvedOwner ? findKnownClaimByOwner(resolvedOwner) : null;
+    const useExactClaimBounds = anchor === "tl" && (matched ? w === matched.width && h === matched.height : w === MAX_CLAIM_W && h === MAX_CLAIM_H);
+    const built2 = buildOverlayURL(
+      window.location.origin,
+      useExactClaimBounds ? {
+        target: resolvedOwner ? `claim:${resolvedOwner}` : "claim",
+        bg,
+        fit,
+        cursors,
+        hud
+      } : {
+        target: resolvedOwner ? `claim:${resolvedOwner}` : "claim",
+        viewW: w,
+        viewH: h,
+        bg,
+        fit,
+        anchor,
+        cursors,
+        hud
+      }
+    );
+    inputOvUrl.value = built2;
+    btnOvOpen.href = built2;
+    if (matched) {
+      try {
+        const u = new URL(built2);
+        const parsed = parseOverlayURL(u.pathname, u.search, u.hash);
+        const resolved = applyClaimBoundsToSpec(parsed, matched);
+        const endX = resolved.camX + BigInt(resolved.viewW - 1);
+        const endY = resolved.camY + BigInt(resolved.viewH - 1);
+        let hintText = `Claim (${matched.owner}): (${resolved.camX}, ${resolved.camY}) \u2192 (${endX}, ${endY}) \xB7 ${resolved.viewW}\xD7${resolved.viewH} \xB7 auto-tracks updates`;
+        if (resolved.viewW < 400 && resolved.viewH < 300) {
+          const mult = Math.max(1, Math.min(8, Math.floor(Math.min(1280 / resolved.viewW, 720 / resolved.viewH))));
+          if (mult > 1) {
+            hintText += ` \xB7 OBS ${mult}\xD7: ${resolved.viewW * mult}\xD7${resolved.viewH * mult}`;
+          }
+        }
+        overlayDimsHint.textContent = hintText;
+      } catch {
+        overlayDimsHint.textContent = "";
+      }
+    } else {
+      overlayDimsHint.textContent = `Personal claim (${resolvedOwner || "current user"}) \xB7 no claim found yet \u2014 will auto-appear once claimed`;
+    }
+    return;
+  }
   const built = buildOverlayURL(window.location.origin, {
     target,
     viewW: w,
     viewH: h,
-    bg: optOvTrans.checked ? "transparent" : "#ffffff",
-    fit: inputOvFit.value || "contain",
+    bg,
+    fit,
     anchor,
-    cursors: optOvCursors.checked,
-    hud: optOvHud.checked
+    cursors,
+    hud
   });
   inputOvUrl.value = built;
   btnOvOpen.href = built;
@@ -3555,6 +3755,14 @@ byId("btn-ov-viewport").addEventListener("click", populateOverlayFromViewport);
 byId("btn-ov-selection").addEventListener("click", () => {
   if (!populateOverlayFromSelection()) {
     showToast("Draw a marquee selection first");
+  }
+});
+byId("btn-ov-claim").addEventListener("click", async () => {
+  if (!ownedClaim) {
+    await fetchMyClaims();
+  }
+  if (!populateOverlayFromClaim()) {
+    showToast("No personal claim yet \u2014 URL will auto-track once you claim an area");
   }
 });
 byId("btn-ov-select").addEventListener("click", () => {
@@ -3644,6 +3852,26 @@ function setClaimsError(msg) {
   }
   claimsError.textContent = msg;
   claimsError.hidden = false;
+}
+async function setClaimPublicEdit(claimId, publicEdit) {
+  setClaimsError("");
+  try {
+    const res = await fetch(`/api/claims/${claimId}`, {
+      method: "PATCH",
+      headers: claimHeaders(),
+      body: JSON.stringify({ publicEdit })
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setClaimsError(data.error || "Failed to update public editing");
+      return false;
+    }
+    await Promise.all([fetchMyClaims(), fetchVisibleClaims()]);
+    return true;
+  } catch {
+    setClaimsError("Request failed");
+    return false;
+  }
 }
 async function mutateClaimMember(claimId, username, role) {
   setClaimsError("");
@@ -3746,6 +3974,7 @@ function renderClaimsModal() {
     myClaimOwned.hidden = false;
     myClaimSize.textContent = `${ownedClaim.width}\xD7${ownedClaim.height} px`;
     myClaimBounds.textContent = `(${ownedClaim.minX}, ${ownedClaim.minY}) \u2192 (${ownedClaim.maxX}, ${ownedClaim.maxY})`;
+    optClaimPublicEdit.checked = ownedClaim.publicEdit;
     claimMembersList.textContent = "";
     if (ownedClaim.members.length === 0) {
       const li = document.createElement("li");
@@ -3798,7 +4027,11 @@ function renderClaimsModal() {
       const sizeHint = document.createElement("span");
       sizeHint.className = "hint mono-readout";
       sizeHint.textContent = `${cl.width}\xD7${cl.height}`;
-      titleSpan.append(ownerStrong, makeRoleBadge(myRole), sizeHint);
+      titleSpan.append(ownerStrong, makeRoleBadge(myRole));
+      if (cl.publicEdit) {
+        titleSpan.appendChild(makeRoleBadge("open"));
+      }
+      titleSpan.appendChild(sizeHint);
       const btns = document.createElement("div");
       btns.className = "claim-actions-row";
       const jumpBtn = document.createElement("button");
@@ -3822,6 +4055,26 @@ function renderClaimsModal() {
       top.append(titleSpan, btns);
       li.appendChild(top);
       if (myRole === "admin") {
+        const pubLabel = document.createElement("label");
+        pubLabel.className = "claim-public-toggle";
+        const pubCheck = document.createElement("input");
+        pubCheck.type = "checkbox";
+        pubCheck.checked = cl.publicEdit;
+        pubCheck.addEventListener("change", async () => {
+          const desired = pubCheck.checked;
+          pubCheck.disabled = true;
+          const ok = await setClaimPublicEdit(cl.id, desired);
+          pubCheck.disabled = false;
+          if (!ok) {
+            pubCheck.checked = !desired;
+            return;
+          }
+          showToast(desired ? `Anyone can now edit ${cl.owner}'s claim` : `${cl.owner}'s claim restricted to collaborators`);
+        });
+        const pubText = document.createElement("span");
+        pubText.textContent = "Allow anyone to edit this area";
+        pubLabel.append(pubCheck, pubText);
+        li.appendChild(pubLabel);
         const subForm = document.createElement("form");
         subForm.className = "chat-form";
         const subInput = document.createElement("input");
@@ -3977,6 +4230,12 @@ btnClaimJump.addEventListener("click", () => {
   claimsDialog.close();
   jumpToClaim(ownedClaim);
 });
+btnClaimOverlay.addEventListener("click", () => {
+  if (!ownedClaim) return;
+  claimsDialog.close();
+  populateOverlayFromClaim();
+  overlayDialog.showModal();
+});
 btnClaimDelete.addEventListener("click", () => {
   claimDeleteConfirmRow.hidden = false;
 });
@@ -4001,6 +4260,18 @@ btnClaimDeleteConfirm.addEventListener("click", async () => {
   } catch {
     setClaimsError("Remove claim request failed");
   }
+});
+optClaimPublicEdit.addEventListener("change", async () => {
+  if (!ownedClaim) return;
+  const desired = optClaimPublicEdit.checked;
+  optClaimPublicEdit.disabled = true;
+  const ok = await setClaimPublicEdit(ownedClaim.id, desired);
+  optClaimPublicEdit.disabled = false;
+  if (!ok) {
+    optClaimPublicEdit.checked = !desired;
+    return;
+  }
+  showToast(desired ? "Anyone can now edit your claim" : "Claim restricted to collaborators");
 });
 claimMemberForm.addEventListener("submit", async (e) => {
   e.preventDefault();

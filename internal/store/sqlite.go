@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS claims (
 	min_y       INTEGER NOT NULL,
 	max_x       INTEGER NOT NULL,
 	max_y       INTEGER NOT NULL,
+	public_edit INTEGER NOT NULL DEFAULT 0,
 	created_at  INTEGER NOT NULL,
 	updated_at  INTEGER NOT NULL
 );
@@ -82,15 +83,16 @@ func (e *OverlapError) Error() string {
 }
 
 type ClaimRecord struct {
-	ID        int64
-	OwnerKey  string
-	OwnerName string
-	MinX      int64
-	MinY      int64
-	MaxX      int64
-	MaxY      int64
-	CreatedAt int64
-	UpdatedAt int64
+	ID         int64
+	OwnerKey   string
+	OwnerName  string
+	MinX       int64
+	MinY       int64
+	MaxX       int64
+	MaxY       int64
+	PublicEdit bool
+	CreatedAt  int64
+	UpdatedAt  int64
 }
 
 type ClaimMemberRecord struct {
@@ -168,8 +170,47 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := ensureClaimsPublicEditColumn(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate claims schema: %w", err)
+	}
 
 	return &Store{db: db}, nil
+}
+
+func ensureClaimsPublicEditColumn(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(claims);`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	hasCol := false
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return err
+		}
+		if name == "public_edit" {
+			hasCol = true
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if hasCol {
+		return nil
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE claims ADD COLUMN public_edit INTEGER NOT NULL DEFAULT 0;`)
+	return err
 }
 
 func (s *Store) Close() error {
@@ -433,7 +474,7 @@ func (s *Store) ListBookmarks(ctx context.Context, limit int) ([]Bookmark, error
 func (s *Store) ListAllClaims(ctx context.Context) ([]ClaimRecord, []ClaimMemberRecord, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, owner_key, owner_name, min_x, min_y, max_x, max_y, created_at, updated_at
+		`SELECT id, owner_key, owner_name, min_x, min_y, max_x, max_y, public_edit, created_at, updated_at
 		 FROM claims ORDER BY id ASC`,
 	)
 	if err != nil {
@@ -442,10 +483,12 @@ func (s *Store) ListAllClaims(ctx context.Context) ([]ClaimRecord, []ClaimMember
 	var claimsOut []ClaimRecord
 	for rows.Next() {
 		var r ClaimRecord
-		if err := rows.Scan(&r.ID, &r.OwnerKey, &r.OwnerName, &r.MinX, &r.MinY, &r.MaxX, &r.MaxY, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		var pubInt int
+		if err := rows.Scan(&r.ID, &r.OwnerKey, &r.OwnerName, &r.MinX, &r.MinY, &r.MaxX, &r.MaxY, &pubInt, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			_ = rows.Close()
 			return nil, nil, err
 		}
+		r.PublicEdit = pubInt != 0
 		claimsOut = append(claimsOut, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -540,11 +583,15 @@ func (s *Store) createClaim(ctx context.Context, rec ClaimRecord, replace bool) 
 		rec.UpdatedAt = rec.CreatedAt
 	}
 
+	pubInt := 0
+	if rec.PublicEdit {
+		pubInt = 1
+	}
 	res, err := tx.ExecContext(
 		ctx,
-		`INSERT INTO claims (owner_key, owner_name, min_x, min_y, max_x, max_y, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.OwnerKey, rec.OwnerName, rec.MinX, rec.MinY, rec.MaxX, rec.MaxY, rec.CreatedAt, rec.UpdatedAt,
+		`INSERT INTO claims (owner_key, owner_name, min_x, min_y, max_x, max_y, public_edit, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.OwnerKey, rec.OwnerName, rec.MinX, rec.MinY, rec.MaxX, rec.MaxY, pubInt, rec.CreatedAt, rec.UpdatedAt,
 	)
 	if err != nil {
 		return ClaimRecord{}, err
@@ -558,6 +605,32 @@ func (s *Store) createClaim(ctx context.Context, rec ClaimRecord, replace bool) 
 	}
 	rec.ID = id
 	return rec, nil
+}
+
+func (s *Store) UpdateClaimPublicEdit(ctx context.Context, id int64, publicEdit bool, updatedAt int64) error {
+	pubInt := 0
+	if publicEdit {
+		pubInt = 1
+	}
+	if updatedAt == 0 {
+		updatedAt = time.Now().Unix()
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE claims SET public_edit = ?, updated_at = ? WHERE id = ?`,
+		pubInt, updatedAt, id,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrClaimNotFound
+	}
+	return nil
 }
 
 func (s *Store) DeleteClaim(ctx context.Context, id int64) error {
