@@ -320,13 +320,16 @@ func TestClaimsPublicEditAndMigration(t *testing.T) {
 		t.Fatalf("stranger SetPublicEdit got %v, want ErrForbidden", err)
 	}
 
-	// Owner enables public edit -> stranger is allowed.
+	// Owner enables public edit -> named/authenticated user is allowed, empty/unauthenticated user is still blocked.
 	updated, err := mgr.SetPublicEdit(ctx, cl.ID, "alice", true)
 	if err != nil || !updated.PublicEdit {
 		t.Fatalf("owner SetPublicEdit(true) = (%+v, %v)", updated, err)
 	}
 	if _, blocked := mgr.CheckBlocked("Stranger", inOps); blocked {
 		t.Fatal("stranger should be allowed when PublicEdit=true")
+	}
+	if _, blocked := mgr.CheckBlocked("", inOps); !blocked {
+		t.Fatal("empty/unauthenticated user should remain blocked even when PublicEdit=true")
 	}
 
 	// Persists across reload.
@@ -349,5 +352,48 @@ func TestClaimsPublicEditAndMigration(t *testing.T) {
 	}
 	if _, blocked := mgr2.CheckBlocked("Stranger", inOps); !blocked {
 		t.Fatal("stranger should be blocked after PublicEdit=false")
+	}
+}
+
+func TestNoClaimStarterAreaProtection(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "claims-noclaim.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, _, _, _, ok := coord.StarterBoundsForTag("welcome", 1024)
+	if !ok {
+		t.Fatal("StarterBoundsForTag failed")
+	}
+	mgr.SetNoClaimBounds(sb)
+
+	// Inside starter area rejected.
+	if _, err := mgr.Create(ctx, "Alice", sb.MinX, sb.MinY, sb.MinX+10, sb.MinY+10); !errors.Is(err, ErrProtectedArea) {
+		t.Fatalf("inside starter area got err=%v, want ErrProtectedArea", err)
+	}
+	// Partially overlapping edge rejected.
+	if _, err := mgr.Create(ctx, "Alice", sb.MaxX, sb.MaxY, sb.MaxX+50, sb.MaxY+50); !errors.Is(err, ErrProtectedArea) {
+		t.Fatalf("overlapping starter area got err=%v, want ErrProtectedArea", err)
+	}
+
+	// Edge-adjacent outside starter area succeeds.
+	cl, err := mgr.Create(ctx, "Alice", sb.MaxX+1, sb.MinY, sb.MaxX+100, sb.MinY+99)
+	if err != nil {
+		t.Fatalf("adjacent outside starter area failed: %v", err)
+	}
+
+	// Replace onto starter area is rejected without removing Alice's existing claim.
+	if _, err := mgr.Replace(ctx, "Alice", sb.MinX-10, sb.MinY-10, sb.MinX, sb.MinY); !errors.Is(err, ErrProtectedArea) {
+		t.Fatalf("replace overlapping starter area got err=%v, want ErrProtectedArea", err)
+	}
+	owned, _ := mgr.ForUser("Alice")
+	if owned == nil || owned.ID != cl.ID {
+		t.Fatalf("existing claim lost after rejected Replace: %+v", owned)
 	}
 }

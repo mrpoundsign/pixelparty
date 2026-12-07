@@ -1263,6 +1263,7 @@ function claimRoleForUser(claim, username) {
   return "viewer";
 }
 function canUserDrawInClaim(claim, username) {
+  if (normalizeUserKey(username) === "") return false;
   if (claim.publicEdit) return true;
   const role = claimRoleForUser(claim, username);
   return role === "owner" || role === "admin" || role === "editor";
@@ -1339,6 +1340,82 @@ function findOverlappingOtherClaim(claims, minX, minY, maxX, maxY, username) {
   return null;
 }
 
+// web/src/auth.ts
+function parseStarterBounds(dto) {
+  if (!dto) return null;
+  try {
+    const minX = BigInt(dto.minX);
+    const minY = BigInt(dto.minY);
+    const maxX = BigInt(dto.maxX);
+    const maxY = BigInt(dto.maxY);
+    if (maxX < minX || maxY < minY) return null;
+    const centerX = dto.centerX ? BigInt(dto.centerX) : (minX + maxX + 1n) / 2n;
+    const centerY = dto.centerY ? BigInt(dto.centerY) : (minY + maxY + 1n) / 2n;
+    const tag = (dto.tag ?? "").trim();
+    return { minX, minY, maxX, maxY, centerX, centerY, tag };
+  } catch {
+    return null;
+  }
+}
+function boundsOverlap(aMinX, aMinY, aMaxX, aMaxY, b) {
+  const loX = aMinX < aMaxX ? aMinX : aMaxX;
+  const hiX = aMinX < aMaxX ? aMaxX : aMinX;
+  const loY = aMinY < aMaxY ? aMinY : aMaxY;
+  const hiY = aMinY < aMaxY ? aMaxY : aMinY;
+  return loX <= b.maxX && hiX >= b.minX && loY <= b.maxY && hiY >= b.minY;
+}
+function pointInBounds(x, y, b) {
+  return x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY;
+}
+function rectInBounds(minX, minY, maxX, maxY, b) {
+  const loX = minX < maxX ? minX : maxX;
+  const hiX = minX < maxX ? maxX : minX;
+  const loY = minY < maxY ? minY : maxY;
+  const hiY = minY < maxY ? maxY : minY;
+  return loX >= b.minX && hiX <= b.maxX && loY >= b.minY && hiY <= b.maxY;
+}
+function buildTwitchLoginURL(hash) {
+  const trimmed = hash.trim();
+  if (trimmed.startsWith("#") && trimmed.length > 1) {
+    return `/auth/twitch/login?hash=${encodeURIComponent(trimmed)}`;
+  }
+  return "/auth/twitch/login";
+}
+function isSafeAvatarURL(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+// web/src/touch.ts
+function pinchMetrics(a, b) {
+  return {
+    midX: (a.x + b.x) / 2,
+    midY: (a.y + b.y) / 2,
+    dist: Math.hypot(b.x - a.x, b.y - a.y)
+  };
+}
+function computePinchZoomIdx(startZoomIdx, startDist, curDist, zoomCount) {
+  if (zoomCount <= 1) return 0;
+  const safeStart = Math.max(10, startDist);
+  const ratio = Math.max(0.1, curDist / safeStart);
+  const steps = Math.round(Math.log2(ratio));
+  return Math.max(0, Math.min(zoomCount - 1, startZoomIdx + steps));
+}
+function computePinchCamera(anchorWX, anchorWY, midX, midY, rectLeft, rectTop, rectWidth, rectHeight, viewW, viewH) {
+  const fracX = (midX - rectLeft) / Math.max(1, rectWidth);
+  const fracY = (midY - rectTop) / Math.max(1, rectHeight);
+  return {
+    camX: anchorWX - BigInt(Math.round(fracX * viewW)),
+    camY: anchorWY - BigInt(Math.round(fracY * viewH))
+  };
+}
+
 // web/src/app.ts
 var PALETTE = [
   "#000000",
@@ -1391,6 +1468,9 @@ var pixelCanvas = byId("pixel-canvas");
 var overlayCanvas = byId("overlay-canvas");
 var pixelCtx = mustContext2D(pixelCanvas, { alpha: false });
 var overlayCtx = mustContext2D(overlayCanvas);
+var guestReadonlyBanner = byId("guest-readonly-banner");
+var btnBannerTwitchLogin = byId("btn-banner-twitch-login");
+var btnBannerStarter = byId("btn-banner-starter");
 var toastEl = byId("toast");
 var a11yStatus = byId("a11y-status");
 var clipboardToolbar = byId("clipboard-toolbar");
@@ -1409,7 +1489,14 @@ var clipboardStatus = byId("clipboard-status");
 var locationLabel = byId("location-label");
 var connDot = byId("conn-dot");
 var presenceText = byId("presence-text");
+var btnUsername = byId("btn-username");
 var usernameLabel = byId("username-label");
+var authControls = byId("auth-controls");
+var btnTwitchLogin = byId("btn-twitch-login");
+var twitchUserBar = byId("twitch-user-bar");
+var twitchAvatar = byId("twitch-avatar");
+var twitchDisplayName = byId("twitch-display-name");
+var btnTwitchLogout = byId("btn-twitch-logout");
 var zoomLabel = byId("zoom-label");
 var telCursor = byId("tel-cursor");
 var telView = byId("tel-view");
@@ -1422,6 +1509,12 @@ var paletteGrid = byId("palette-swatches");
 var optFill = byId("opt-fill");
 var optGrid = byId("opt-grid");
 var optShowClaims = byId("opt-show-claims");
+var btnCanvasTool = byId("btn-canvas-tool");
+var canvasToolIcon = byId("canvas-tool-icon");
+var canvasToolSize = byId("canvas-tool-size");
+var canvasColorSwatch = byId("canvas-color-swatch");
+var canvasToolPopover = byId("canvas-tool-popover");
+var canvasColorPopover = byId("canvas-color-popover");
 var claimSearchInput = byId("claim-search-input");
 var claimSearchResults = byId("claim-search-results");
 var claimSearchStatus = byId("claim-search-status");
@@ -1463,6 +1556,9 @@ var btnOvOpen = byId("btn-ov-open");
 var overlayError = byId("overlay-error");
 var overlayForm = byId("overlay-form");
 var claimsDialog = byId("claims-dialog");
+var claimsAuthNotice = byId("claims-auth-notice");
+var btnClaimsTwitchLogin = byId("btn-claims-twitch-login");
+var claimCreateCard = byId("claim-create-card");
 var claimOverwriteWarning = byId("claim-overwrite-warning");
 var claimOverlapWarning = byId("claim-overlap-warning");
 var claimOverwriteConfirmRow = byId("claim-overwrite-confirm-row");
@@ -1484,6 +1580,7 @@ var claimDeleteConfirmRow = byId("claim-delete-confirm-row");
 var btnClaimDeleteConfirm = byId("btn-claim-delete-confirm");
 var btnClaimDeleteCancel = byId("btn-claim-delete-cancel");
 var optClaimPublicEdit = byId("opt-claim-public-edit");
+var claimPublicEditLabel = byId("claim-public-edit-label");
 var claimMemberForm = byId("claim-member-form");
 var inputClaimMember = byId("input-claim-member");
 var inputClaimRole = byId("input-claim-role");
@@ -1517,6 +1614,7 @@ var state = {
   hoverWY: 0n,
   spaceHeld: false,
   shiftHeld: false,
+  altHeld: false,
   dragging: false,
   dragMode: "",
   dragStartWX: 0n,
@@ -1546,6 +1644,36 @@ var collabClaims = [];
 var pendingClaimAction = null;
 var visibleClaimsFetchTimer = null;
 var lastClaimBlockedAt = 0;
+var lastGuestBlockedAt = 0;
+var authState = {
+  authEnabled: false,
+  authenticated: false,
+  allowGuestDraw: true,
+  user: null,
+  starterBounds: null,
+  userKey: ""
+};
+function activeStarterBounds() {
+  if (authState.authEnabled && !authState.authenticated && authState.starterBounds) {
+    return authState.starterBounds;
+  }
+  return null;
+}
+function effectiveClaimUser() {
+  if (authState.authEnabled) {
+    return authState.authenticated && authState.user ? authState.user.login : "";
+  }
+  return state.username;
+}
+function canGuestWrite() {
+  return !authState.authEnabled || authState.authenticated || authState.allowGuestDraw;
+}
+function notifyGuestBlocked(msg) {
+  const now = performance.now();
+  if (now - lastGuestBlockedAt < 1200) return;
+  lastGuestBlockedAt = now;
+  showToast(msg);
+}
 var ws = null;
 var hasConnectedOnce = false;
 var pendingHelloName = null;
@@ -1656,6 +1784,41 @@ function hexToRgb(hex) {
 function rgbToHex(r, g, b) {
   return "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
 }
+var HAS_NATIVE_POPOVER = Object.hasOwn(HTMLElement.prototype, "popover");
+function closePopover(el) {
+  if (HAS_NATIVE_POPOVER && typeof el.hidePopover === "function") {
+    try {
+      el.hidePopover();
+    } catch {
+    }
+  } else {
+    el.classList.remove("is-open");
+  }
+}
+function initPopoverFallback() {
+  if (HAS_NATIVE_POPOVER) return;
+  const popovers = [canvasToolPopover, canvasColorPopover];
+  document.addEventListener("click", (e) => {
+    if (!(e.target instanceof Element)) return;
+    const trigger = e.target.closest("button[popovertarget]");
+    if (trigger) {
+      const targetId = trigger.getAttribute("popovertarget");
+      const target = targetId ? document.getElementById(targetId) : null;
+      if (!target) return;
+      const wasOpen = target.classList.contains("is-open");
+      for (const p of popovers) p.classList.remove("is-open");
+      if (!wasOpen) target.classList.add("is-open");
+      return;
+    }
+    if (e.target.closest(".canvas-popover")) return;
+    for (const p of popovers) p.classList.remove("is-open");
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      for (const p of popovers) p.classList.remove("is-open");
+    }
+  });
+}
 function setColor(hex) {
   const parsed = hexToRgb(hex);
   if (!parsed) return false;
@@ -1663,6 +1826,7 @@ function setColor(hex) {
   const norm = rgbToHex(parsed.r, parsed.g, parsed.b);
   colorPicker.value = norm;
   colorHex.value = norm;
+  canvasColorSwatch.style.backgroundColor = norm;
   for (const btn of paletteGrid.querySelectorAll(".swatch")) {
     btn.classList.toggle("is-selected", btn.dataset.hex === norm);
   }
@@ -1682,6 +1846,7 @@ function buildPalette() {
       if (state.tool === "eraser" || state.tool === "eyedropper" || state.tool === "pan" || state.tool === "select" || state.tool === "paste") {
         selectTool("pencil");
       }
+      closePopover(canvasColorPopover);
     });
     paletteGrid.appendChild(btn);
   }
@@ -1972,7 +2137,7 @@ function drawMarqueeBox(minX, minY, wPx, hPx, strokeColor, fillColor, label) {
   overlayCtx.restore();
 }
 function drawClaimBox(cl) {
-  const role = claimRoleForUser(cl, state.username);
+  const role = claimRoleForUser(cl, effectiveClaimUser());
   let strokeColor = "#ef4444";
   let fillColor = "rgba(239, 68, 68, 0.06)";
   let label = `\u{1F512} ${cl.owner}`;
@@ -1990,7 +2155,7 @@ function drawClaimBox(cl) {
   } else if (cl.publicEdit) {
     strokeColor = "#0ea5e9";
     fillColor = "rgba(14, 165, 233, 0.07)";
-    label = `\u{1F513} ${cl.owner} (open)`;
+    label = authState.authEnabled && !authState.authenticated ? `\u{1F513} ${cl.owner} (open \xB7 sign in)` : `\u{1F513} ${cl.owner} (open)`;
     dashed = false;
   }
   const z = currentZoom();
@@ -2030,11 +2195,47 @@ function drawClaimBox(cl) {
   overlayCtx.fillText(label, lx + 5, ly + 11);
   overlayCtx.restore();
 }
+function drawStarterBoundary(sb) {
+  if (!boundsOverlap(state.camX, state.camY, state.camX + BigInt(state.viewW - 1), state.camY + BigInt(state.viewH - 1), sb)) {
+    return;
+  }
+  const z = currentZoom();
+  const w = overlayCanvas.width;
+  const h = overlayCanvas.height;
+  const sx = Number(sb.minX - state.camX) * z;
+  const sy = Number(sb.minY - state.camY) * z;
+  const sw = Number(sb.maxX - sb.minX + 1n) * z;
+  const sh = Number(sb.maxY - sb.minY + 1n) * z;
+  const ix0 = Math.max(0, Math.min(w, sx));
+  const iy0 = Math.max(0, Math.min(h, sy));
+  overlayCtx.save();
+  overlayCtx.lineWidth = 2;
+  overlayCtx.setLineDash([8, 6]);
+  overlayCtx.strokeStyle = "#9146ff";
+  overlayCtx.strokeRect(sx + 1, sy + 1, Math.max(1, sw - 2), Math.max(1, sh - 2));
+  overlayCtx.setLineDash([]);
+  const tagPrefix = sb.tag ? `#${sb.tag} ` : "";
+  const label = authState.authenticated ? `${tagPrefix}Starter Area \u2014 public, unclaimed` : `${tagPrefix}Starter Area \u2014 guests can draw here`;
+  overlayCtx.font = "600 11px system-ui, sans-serif";
+  const labelW = overlayCtx.measureText(label).width + 14;
+  const lx = Math.max(8, Math.min(w - labelW - 8, ix0 + 8));
+  const ly = Math.max(8, Math.min(h - 26, iy0 + 8));
+  overlayCtx.fillStyle = "rgba(145, 70, 255, 0.92)";
+  overlayCtx.fillRect(lx, ly, labelW, 20);
+  overlayCtx.fillStyle = "#ffffff";
+  overlayCtx.fillText(label, lx + 7, ly + 14);
+  overlayCtx.restore();
+}
 function renderOverlay() {
   const w = overlayCanvas.width;
   const h = overlayCanvas.height;
   const z = currentZoom();
   overlayCtx.clearRect(0, 0, w, h);
+  if (authState.authEnabled && authState.starterBounds) {
+    if (!authState.authenticated || optShowClaims.checked) {
+      drawStarterBoundary(authState.starterBounds);
+    }
+  }
   if (optShowClaims.checked && visibleClaims.length > 0) {
     for (const cl of visibleClaims) {
       drawClaimBox(cl);
@@ -2048,7 +2249,7 @@ function renderOverlay() {
         const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
         let blocked = false;
         for (const [px, py] of pts) {
-          if (findBlockingClaimForPoint(visibleClaims, px, py, state.username)) {
+          if (findBlockingClaimForPoint(visibleClaims, px, py, effectiveClaimUser())) {
             blocked = true;
             break;
           }
@@ -2084,7 +2285,7 @@ function renderOverlay() {
       oy,
       ox + BigInt(clipboard.w - 1),
       oy + BigInt(clipboard.h - 1),
-      state.username
+      effectiveClaimUser()
     );
     const hint = blocker ? `Overlaps ${blocker.owner}'s claim` : state.dragMode === "paste-position" ? `Release to stamp ${clipboard.w}\xD7${clipboard.h}` : `Stamp ${clipboard.w}\xD7${clipboard.h}`;
     drawMarqueeBox(
@@ -2161,6 +2362,24 @@ function updateChatRegionBadge(centerX, centerY) {
   }
   chatRegionLabel.title = `Chat region (${rx}, ${ry})`;
 }
+function updateGuestReadonlyBanner() {
+  const sb = activeStarterBounds();
+  if (!sb) {
+    guestReadonlyBanner.hidden = true;
+    return;
+  }
+  const inStarter = boundsOverlap(
+    state.camX,
+    state.camY,
+    state.camX + BigInt(state.viewW - 1),
+    state.camY + BigInt(state.viewH - 1),
+    sb
+  );
+  guestReadonlyBanner.hidden = inStarter;
+  if (!inStarter) {
+    btnBannerStarter.textContent = sb.tag ? `Go to #${sb.tag}` : "Go to Starter Area";
+  }
+}
 function updateTelemetry() {
   telCursor.textContent = `${state.hoverWX}, ${state.hoverWY}`;
   const cx = chunkOf(state.hoverWX);
@@ -2172,6 +2391,7 @@ function updateTelemetry() {
   const ry = regionOf(centerY);
   telRegion.textContent = `${rx}, ${ry}`;
   updateChatRegionBadge(centerX, centerY);
+  updateGuestReadonlyBanner();
   if (isNearActiveBookmark(centerX, centerY)) {
     locationLabel.textContent = `#${state.activeTag}`;
     return;
@@ -2193,8 +2413,12 @@ function connectWS() {
       scheduleRender();
     }
     hasConnectedOnce = true;
-    pendingHelloName = state.username;
-    socket.send(encodeHello(state.username));
+    if (!authState.authEnabled) {
+      pendingHelloName = state.username;
+      socket.send(encodeHello(state.username));
+    } else {
+      pendingHelloName = null;
+    }
     sendViewportNow();
   });
   socket.addEventListener("message", async (event) => {
@@ -2209,7 +2433,11 @@ function connectWS() {
       case OP.WELCOME:
         if ("clientId" in msg) {
           state.clientId = msg.clientId;
-          if (pendingHelloName === null || msg.username === pendingHelloName || msg.username !== `Artist-${msg.clientId}`) {
+          if (authState.authEnabled) {
+            state.username = msg.username;
+            usernameLabel.textContent = msg.username;
+            scheduleRender();
+          } else if (pendingHelloName === null || msg.username === pendingHelloName || msg.username !== `Artist-${msg.clientId}`) {
             state.username = msg.username;
             usernameLabel.textContent = msg.username;
             void fetchMyClaims();
@@ -2418,14 +2646,28 @@ function notifyClaimBlocked(owner) {
 }
 function findBlockingForPoints(pts) {
   if (visibleClaims.length === 0) return null;
+  const user = effectiveClaimUser();
   for (const [px, py] of pts) {
-    const blocker = findBlockingClaimForPoint(visibleClaims, px, py, state.username);
+    const blocker = findBlockingClaimForPoint(visibleClaims, px, py, user);
     if (blocker) return blocker;
   }
   return null;
 }
 function stampStrokeLocal(pts, size, color) {
+  if (!canGuestWrite()) {
+    notifyGuestBlocked("Sign in with Twitch to draw");
+    return false;
+  }
   const pixels = rasterizeStroke(pts, size);
+  const sb = activeStarterBounds();
+  if (sb) {
+    for (const [px, py] of pixels) {
+      if (!pointInBounds(px, py, sb)) {
+        notifyGuestBlocked("Sign in with Twitch to draw outside the starter area");
+        return false;
+      }
+    }
+  }
   const blocker = findBlockingForPoints(pixels);
   if (blocker) {
     notifyClaimBlocked(blocker.owner);
@@ -2505,8 +2747,50 @@ function sendCursorPosition(wx, wy) {
   if (dx < -32e3 || dx > 32e3 || dy < -32e3 || dy > 32e3) return;
   ws.send(encodeCursor(dx, dy, state.rgb.r, state.rgb.g, state.rgb.b));
 }
+var activeTouches = /* @__PURE__ */ new Map();
+var pinchState = null;
+var ignoreTouchesUntilAllUp = false;
+var pendingTouchDraw = null;
+function captureCanvasPointer(pointerId) {
+  try {
+    pixelCanvas.setPointerCapture(pointerId);
+  } catch {
+  }
+}
 pixelCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
 pixelCanvas.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "touch") {
+    activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    captureCanvasPointer(e.pointerId);
+    if (activeTouches.size >= 2) {
+      pendingTouchDraw = null;
+      if (state.dragging) {
+        if (state.activePointerId !== null) {
+          try {
+            pixelCanvas.releasePointerCapture(state.activePointerId);
+          } catch {
+          }
+        }
+        state.dragging = false;
+        state.dragMode = "";
+        state.activePointerId = null;
+        updateCanvasCursor();
+        scheduleRender();
+      }
+      ignoreTouchesUntilAllUp = true;
+      const pts = Array.from(activeTouches.values());
+      const { midX, midY, dist } = pinchMetrics(pts[0], pts[1]);
+      const [anchorWX, anchorWY] = screenToWorld(midX, midY);
+      pinchState = {
+        startDist: Math.max(10, dist),
+        startZoomIdx: state.zoomIdx,
+        anchorWX,
+        anchorWY
+      };
+      return;
+    }
+    if (ignoreTouchesUntilAllUp) return;
+  }
   if (state.activePointerId !== null) return;
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
   state.hoverWX = wx;
@@ -2515,13 +2799,14 @@ pixelCanvas.addEventListener("pointerdown", (e) => {
   const isPanButton = e.button === 1 || e.button === 2 || state.spaceHeld || state.tool === "pan";
   if (isPanButton) {
     state.activePointerId = e.pointerId;
-    pixelCanvas.setPointerCapture(e.pointerId);
+    captureCanvasPointer(e.pointerId);
     state.dragging = true;
     state.dragMode = "pan";
     state.panOriginClientX = e.clientX;
     state.panOriginClientY = e.clientY;
     state.panOriginCamX = state.camX;
     state.panOriginCamY = state.camY;
+    updateCanvasCursor();
     return;
   }
   if (e.button !== 0) return;
@@ -2536,7 +2821,7 @@ pixelCanvas.addEventListener("pointerdown", (e) => {
   if (state.tool === "paste") {
     if (e.pointerType === "touch") {
       state.activePointerId = e.pointerId;
-      pixelCanvas.setPointerCapture(e.pointerId);
+      captureCanvasPointer(e.pointerId);
       state.dragging = true;
       state.dragMode = "paste-position";
       scheduleRender();
@@ -2546,7 +2831,7 @@ pixelCanvas.addEventListener("pointerdown", (e) => {
     return;
   }
   state.activePointerId = e.pointerId;
-  pixelCanvas.setPointerCapture(e.pointerId);
+  captureCanvasPointer(e.pointerId);
   state.dragging = true;
   state.dragStartWX = wx;
   state.dragStartWY = wy;
@@ -2557,7 +2842,19 @@ pixelCanvas.addEventListener("pointerdown", (e) => {
   if (state.tool === "pencil" || state.tool === "eraser") {
     state.dragMode = "draw";
     const col = state.tool === "eraser" ? { r: 255, g: 255, b: 255 } : state.rgb;
-    beginBrushStroke(wx, wy, col);
+    if (e.pointerType === "touch") {
+      pendingTouchDraw = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        wx,
+        wy,
+        col,
+        committed: false
+      };
+    } else {
+      beginBrushStroke(wx, wy, col);
+    }
   } else if (state.tool === "select") {
     state.dragMode = "select";
     state.hadSelectionBeforeDrag = state.selection !== null;
@@ -2568,6 +2865,40 @@ pixelCanvas.addEventListener("pointerdown", (e) => {
   }
 });
 pixelCanvas.addEventListener("pointermove", (e) => {
+  if (e.pointerType === "touch" && activeTouches.has(e.pointerId)) {
+    activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinchState && activeTouches.size >= 2) {
+      const pts = Array.from(activeTouches.values());
+      const { midX, midY, dist } = pinchMetrics(pts[0], pts[1]);
+      const rect = pixelCanvas.getBoundingClientRect();
+      const nextIdx = computePinchZoomIdx(pinchState.startZoomIdx, pinchState.startDist, dist, ZOOM_LEVELS.length);
+      state.zoomIdx = nextIdx;
+      const newZ = currentZoom();
+      state.viewW = Math.min(MAX_VIEWPORT_W, Math.ceil(state.stageW / newZ));
+      state.viewH = Math.min(MAX_VIEWPORT_H, Math.ceil(state.stageH / newZ));
+      const nextCam = computePinchCamera(
+        pinchState.anchorWX,
+        pinchState.anchorWY,
+        midX,
+        midY,
+        rect.left,
+        rect.top,
+        rect.width,
+        rect.height,
+        state.viewW,
+        state.viewH
+      );
+      state.camX = clampCamX(nextCam.camX);
+      state.camY = clampCamY(nextCam.camY);
+      zoomLabel.textContent = `${newZ}\xD7`;
+      telView.textContent = `${state.viewW}\xD7${state.viewH}`;
+      updateTelemetry();
+      scheduleRender();
+      scheduleViewportSync();
+      return;
+    }
+    if (ignoreTouchesUntilAllUp) return;
+  }
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
   state.hoverWX = wx;
   state.hoverWY = wy;
@@ -2598,6 +2929,13 @@ pixelCanvas.addEventListener("pointermove", (e) => {
     return;
   }
   if (state.dragMode === "draw") {
+    if (pendingTouchDraw && pendingTouchDraw.pointerId === e.pointerId && !pendingTouchDraw.committed) {
+      if (Math.hypot(e.clientX - pendingTouchDraw.startX, e.clientY - pendingTouchDraw.startY) < 4) {
+        return;
+      }
+      pendingTouchDraw.committed = true;
+      beginBrushStroke(pendingTouchDraw.wx, pendingTouchDraw.wy, pendingTouchDraw.col);
+    }
     const col = state.tool === "eraser" ? { r: 255, g: 255, b: 255 } : state.rgb;
     extendBrushStroke(state.lastDrawWX, state.lastDrawWY, wx, wy, col);
     state.lastDrawWX = wx;
@@ -2609,7 +2947,26 @@ pixelCanvas.addEventListener("pointermove", (e) => {
   scheduleRender();
 });
 function finishPointerDrag(e, cancelled = false) {
-  if (!state.dragging || e.pointerId !== state.activePointerId) return;
+  if (e.pointerType === "touch") {
+    activeTouches.delete(e.pointerId);
+    try {
+      pixelCanvas.releasePointerCapture(e.pointerId);
+    } catch {
+    }
+    if (pinchState && activeTouches.size < 2) {
+      pinchState = null;
+      sendViewportNow();
+    }
+    if (activeTouches.size === 0) {
+      ignoreTouchesUntilAllUp = false;
+    }
+  }
+  if (!state.dragging || e.pointerId !== state.activePointerId) {
+    if (pendingTouchDraw && pendingTouchDraw.pointerId === e.pointerId) {
+      pendingTouchDraw = null;
+    }
+    return;
+  }
   try {
     pixelCanvas.releasePointerCapture(e.pointerId);
   } catch {
@@ -2618,7 +2975,15 @@ function finishPointerDrag(e, cancelled = false) {
   state.dragging = false;
   state.dragMode = "";
   state.activePointerId = null;
+  updateCanvasCursor();
   if (mode === "draw") {
+    if (pendingTouchDraw && pendingTouchDraw.pointerId === e.pointerId) {
+      const pending = pendingTouchDraw;
+      pendingTouchDraw = null;
+      if (!cancelled && !pending.committed && !ignoreTouchesUntilAllUp) {
+        beginBrushStroke(pending.wx, pending.wy, pending.col);
+      }
+    }
     flushPendingStroke(false);
     return;
   }
@@ -2637,8 +3002,23 @@ function finishPointerDrag(e, cancelled = false) {
     const toolId = activeShapeToolId();
     const [ex, ey] = getConstrainedEnd();
     if (toolId !== 0 && !cancelled) {
+      if (!canGuestWrite()) {
+        notifyGuestBlocked("Sign in with Twitch to draw");
+        scheduleRender();
+        return;
+      }
       try {
         const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
+        const sb = activeStarterBounds();
+        if (sb) {
+          for (const [px, py] of pts) {
+            if (!pointInBounds(px, py, sb)) {
+              notifyGuestBlocked("Sign in with Twitch to draw outside the starter area");
+              scheduleRender();
+              return;
+            }
+          }
+        }
         const blocker = findBlockingForPoints(pts);
         if (blocker) {
           notifyClaimBlocked(blocker.owner);
@@ -2778,10 +3158,16 @@ function updateClipboardUI() {
     clipboardStatus.textContent = "No selection";
   }
 }
-function cursorForTool(toolName) {
-  if (toolName === "pan") return "grab";
-  if (toolName === "paste") return "copy";
-  return "crosshair";
+function updateCanvasCursor() {
+  let mode = state.tool;
+  if (state.dragging && state.dragMode === "pan") {
+    mode = "grabbing";
+  } else if (state.spaceHeld || state.tool === "pan") {
+    mode = "pan";
+  } else if (state.altHeld) {
+    mode = "eyedropper";
+  }
+  pixelCanvas.dataset.cursor = mode;
 }
 function selectTool(toolName) {
   if (toolName === "paste" && !clipboard) {
@@ -2800,7 +3186,13 @@ function selectTool(toolName) {
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-pressed", active ? "true" : "false");
   }
-  pixelCanvas.style.cursor = cursorForTool(toolName);
+  const sourceBtn = document.querySelector(`.tool-btn[data-tool="${toolName}"]`);
+  const iconSvg = sourceBtn?.querySelector("svg");
+  if (iconSvg) {
+    canvasToolIcon.replaceChildren(iconSvg.cloneNode(true));
+  }
+  btnCanvasTool.title = `Tool: ${toolName} (${state.brushSize}px)`;
+  updateCanvasCursor();
   updateClipboardUI();
   scheduleRender();
 }
@@ -2822,6 +3214,10 @@ function copySelection(silentToast = false) {
 function eraseSelection() {
   const sel = state.selection;
   if (!sel) return false;
+  if (!canGuestWrite()) {
+    showToast("Sign in with Twitch to draw");
+    return false;
+  }
   if (viewportSendTimer !== null) {
     sendViewportNow();
   }
@@ -2832,7 +3228,12 @@ function eraseSelection() {
   }
   const x1 = sel.x + BigInt(sel.w - 1);
   const y1 = sel.y + BigInt(sel.h - 1);
-  const blocker = findBlockingClaimForRect(visibleClaims, sel.x, sel.y, x1, y1, state.username);
+  const sb = activeStarterBounds();
+  if (sb && !rectInBounds(sel.x, sel.y, x1, y1, sb)) {
+    showToast("Sign in with Twitch to draw outside the starter area");
+    return false;
+  }
+  const blocker = findBlockingClaimForRect(visibleClaims, sel.x, sel.y, x1, y1, effectiveClaimUser());
   if (blocker) {
     notifyClaimBlocked(blocker.owner);
     return false;
@@ -2849,6 +3250,10 @@ function eraseSelection() {
 function cutSelection() {
   const sel = state.selection;
   if (!sel) return;
+  if (!canGuestWrite()) {
+    showToast("Sign in with Twitch to draw");
+    return;
+  }
   if (sel.w > MAX_CLIPBOARD_DIM || sel.h > MAX_CLIPBOARD_DIM) {
     showToast(`Selection too large to cut (max ${MAX_CLIPBOARD_DIM}\xD7${MAX_CLIPBOARD_DIM})`);
     return;
@@ -2861,13 +3266,18 @@ function cutSelection() {
     showToast("Move selection into view before cutting");
     return;
   }
+  const sb = activeStarterBounds();
+  if (sb && !rectInBounds(sel.x, sel.y, sel.x + BigInt(sel.w - 1), sel.y + BigInt(sel.h - 1), sb)) {
+    showToast("Sign in with Twitch to draw outside the starter area");
+    return;
+  }
   const blocker = findBlockingClaimForRect(
     visibleClaims,
     sel.x,
     sel.y,
     sel.x + BigInt(sel.w - 1),
     sel.y + BigInt(sel.h - 1),
-    state.username
+    effectiveClaimUser()
   );
   if (blocker) {
     notifyClaimBlocked(blocker.owner);
@@ -2913,6 +3323,10 @@ function clearSelectionOrPaste() {
 }
 function stampClipboardAt(wx, wy) {
   if (!clipboard) return;
+  if (!canGuestWrite()) {
+    showToast("Sign in with Twitch to draw");
+    return;
+  }
   if (viewportSendTimer !== null) {
     sendViewportNow();
   }
@@ -2927,14 +3341,17 @@ function stampClipboardAt(wx, wy) {
     }
     return;
   }
+  const sb = activeStarterBounds();
+  const claimUser = effectiveClaimUser();
   for (const batch of res.batches) {
     for (const p of batch.pixels) {
-      const blocker = findBlockingClaimForPoint(
-        visibleClaims,
-        batch.baseX + BigInt(p.dx),
-        batch.baseY + BigInt(p.dy),
-        state.username
-      );
+      const px = batch.baseX + BigInt(p.dx);
+      const py = batch.baseY + BigInt(p.dy);
+      if (sb && !pointInBounds(px, py, sb)) {
+        showToast("Sign in with Twitch to draw outside the starter area");
+        return;
+      }
+      const blocker = findBlockingClaimForPoint(visibleClaims, px, py, claimUser);
       if (blocker) {
         notifyClaimBlocked(blocker.owner);
         return;
@@ -3016,18 +3433,38 @@ btnStampTrans.addEventListener("click", () => {
 for (const btn of document.querySelectorAll(".tool-btn")) {
   btn.addEventListener("click", () => {
     const tool = btn.dataset.tool;
-    if (tool) selectTool(tool);
+    if (tool) {
+      selectTool(tool);
+      closePopover(canvasToolPopover);
+    }
   });
+}
+var BRUSH_SIZES = [1, 2, 4, 6];
+function selectBrushSize(size, announce = false) {
+  state.brushSize = size;
+  canvasToolSize.textContent = `${size}px`;
+  btnCanvasTool.title = `Tool: ${state.tool} (${size}px)`;
+  for (const btn of document.querySelectorAll(".size-btn")) {
+    const active = (Number(btn.dataset.size) || 1) === size;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+  if (announce) {
+    showToast(`Brush size: ${size}px`);
+  }
+  scheduleRender();
+}
+function stepBrushSize(delta) {
+  const idx = BRUSH_SIZES.indexOf(state.brushSize);
+  const curIdx = idx >= 0 ? idx : 0;
+  const nextIdx = Math.max(0, Math.min(BRUSH_SIZES.length - 1, curIdx + delta));
+  if (nextIdx !== curIdx) {
+    selectBrushSize(BRUSH_SIZES[nextIdx], true);
+  }
 }
 for (const btn of document.querySelectorAll(".size-btn")) {
   btn.addEventListener("click", () => {
-    state.brushSize = Number(btn.dataset.size) || 1;
-    for (const other of document.querySelectorAll(".size-btn")) {
-      const active = other === btn;
-      other.classList.toggle("is-active", active);
-      other.setAttribute("aria-pressed", active ? "true" : "false");
-    }
-    scheduleRender();
+    selectBrushSize(Number(btn.dataset.size) || 1);
   });
 }
 colorPicker.addEventListener("input", () => setColor(colorPicker.value));
@@ -3063,6 +3500,11 @@ window.addEventListener("keydown", (e) => {
     if (state.dragging && (state.dragMode === "shape" || state.dragMode === "select")) scheduleRender();
   }
   if (isTypingTarget(e.target) || document.querySelector("dialog[open]")) return;
+  if (e.key === "Alt") {
+    state.altHeld = true;
+    updateCanvasCursor();
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
     const lower = e.key.toLowerCase();
     const selectedText = window.getSelection()?.toString() ?? "";
@@ -3096,11 +3538,12 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "Space") {
     e.preventDefault();
     state.spaceHeld = true;
-    pixelCanvas.style.cursor = "grab";
+    updateCanvasCursor();
     return;
   }
   switch (e.key.toLowerCase()) {
     case "p":
+    case "b":
       selectTool("pencil");
       break;
     case "e":
@@ -3122,8 +3565,39 @@ window.addEventListener("keydown", (e) => {
       selectTool("pan");
       break;
     case "s":
+    case "m":
     case "x":
       selectTool("select");
+      break;
+    case "f":
+      optFill.checked = !optFill.checked;
+      showToast(optFill.checked ? "Fill shapes: On" : "Fill shapes: Off");
+      break;
+    case "g":
+      optGrid.checked = !optGrid.checked;
+      scheduleRender();
+      showToast(optGrid.checked ? "Pixel grid: On" : "Pixel grid: Off");
+      break;
+    case "1":
+      selectBrushSize(BRUSH_SIZES[0], true);
+      break;
+    case "2":
+      selectBrushSize(BRUSH_SIZES[1], true);
+      break;
+    case "3":
+      selectBrushSize(BRUSH_SIZES[2], true);
+      break;
+    case "4":
+      selectBrushSize(BRUSH_SIZES[3], true);
+      break;
+    case "[":
+      stepBrushSize(-1);
+      break;
+    case "]":
+      stepBrushSize(1);
+      break;
+    case "?":
+      byId("help-dialog").showModal();
       break;
     case "=":
     case "+":
@@ -3155,10 +3629,24 @@ window.addEventListener("keyup", (e) => {
     state.shiftHeld = false;
     if (state.dragging && (state.dragMode === "shape" || state.dragMode === "select")) scheduleRender();
   }
+  if (e.key === "Alt") {
+    state.altHeld = false;
+    updateCanvasCursor();
+  }
   if (e.code === "Space") {
     state.spaceHeld = false;
-    pixelCanvas.style.cursor = cursorForTool(state.tool);
+    updateCanvasCursor();
   }
+});
+window.addEventListener("blur", () => {
+  state.shiftHeld = false;
+  state.altHeld = false;
+  state.spaceHeld = false;
+  activeTouches.clear();
+  pinchState = null;
+  pendingTouchDraw = null;
+  ignoreTouchesUntilAllUp = false;
+  updateCanvasCursor();
 });
 function formatTime(unixSec) {
   try {
@@ -3225,6 +3713,19 @@ chatInput.addEventListener("keydown", (e) => {
 });
 chatForm.addEventListener("submit", (e) => {
   e.preventDefault();
+  if (!canGuestWrite()) {
+    showToast("Sign in with Twitch to chat");
+    return;
+  }
+  const sb = activeStarterBounds();
+  if (sb) {
+    const centerX = state.camX + BigInt(Math.floor(state.viewW / 2));
+    const centerY = state.camY + BigInt(Math.floor(state.viewH / 2));
+    if (!pointInBounds(centerX, centerY, sb)) {
+      showToast("Sign in with Twitch to chat outside the starter area");
+      return;
+    }
+  }
   const text = chatInput.value.trim();
   if (!text) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -3240,7 +3741,7 @@ byId("btn-username").addEventListener("click", () => {
 });
 userForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  const clean = Array.from(inputUsername.value.trim()).slice(0, 24).join("").trim();
+  const clean = Array.from(inputUsername.value.trim()).slice(0, 25).join("").trim();
   if (!clean) return;
   state.username = clean;
   localStorage.setItem("pixelparty_username", clean);
@@ -3274,6 +3775,20 @@ async function refreshBookmarks() {
   }
 }
 async function applyHashLocation(rawHash) {
+  const trimmed = rawHash.trim();
+  if ((trimmed === "" || trimmed === "#") && authState.starterBounds) {
+    const sb = authState.starterBounds;
+    if (sb.tag) {
+      state.activeTag = sb.tag;
+      state.bookmarkCenter = { x: sb.centerX, y: sb.centerY };
+      centerCameraOn(sb.centerX, sb.centerY, true);
+      return;
+    }
+    state.activeTag = "origin";
+    state.bookmarkCenter = { x: sb.centerX, y: sb.centerY };
+    centerCameraOn(sb.centerX, sb.centerY, true);
+    return;
+  }
   const parsed = parseHashTarget(rawHash);
   if (!parsed) {
     showToast("Invalid URL coordinate or bookmark");
@@ -3308,13 +3823,16 @@ bookmarksPanel?.addEventListener("click", (e) => {
     void applyHashLocation(href);
   }
 });
-byId("btn-copy-link").addEventListener("click", async () => {
+function currentLocationHash() {
   const centerX = state.camX + BigInt(Math.floor(state.viewW / 2));
   const centerY = state.camY + BigInt(Math.floor(state.viewH / 2));
-  let hash = `#@${centerX},${centerY}`;
   if (isNearActiveBookmark(centerX, centerY)) {
-    hash = state.activeTag === "origin" ? "#" : `#${state.activeTag}`;
+    return state.activeTag === "origin" ? "#@0,0" : `#${state.activeTag}`;
   }
+  return `#@${centerX},${centerY}`;
+}
+byId("btn-copy-link").addEventListener("click", async () => {
+  const hash = currentLocationHash();
   const url = `${window.location.origin}/${hash}`;
   try {
     await navigator.clipboard.writeText(url);
@@ -3344,8 +3862,7 @@ for (const el of [inputJumpX, inputJumpY]) {
   });
 }
 byId("btn-jump-origin").addEventListener("click", () => {
-  window.location.hash = "";
-  void applyHashLocation("");
+  navigateToHash("#@0,0");
   jumpDialog.close("origin");
 });
 function navigateToHash(targetHash) {
@@ -3622,7 +4139,7 @@ function populateOverlayFromClaim() {
     refreshOverlayURL();
     return true;
   }
-  const owner = state.username.trim();
+  const owner = effectiveClaimUser().trim();
   inputOvTarget.value = owner ? `claim:${owner}` : "claim";
   inputOvW.value = String(MAX_CLAIM_W);
   inputOvH.value = String(MAX_CLAIM_H);
@@ -3670,7 +4187,7 @@ function refreshOverlayURL() {
   const hud = optOvHud.checked;
   const claimTarget = parseClaimTarget(target);
   if (claimTarget) {
-    const resolvedOwner = claimTarget.owner || state.username.trim();
+    const resolvedOwner = claimTarget.owner || effectiveClaimUser().trim();
     const matched = resolvedOwner ? findKnownClaimByOwner(resolvedOwner) : null;
     const useExactClaimBounds = anchor === "tl" && (matched ? w === matched.width && h === matched.height : w === MAX_CLAIM_W && h === MAX_CLAIM_H);
     const built2 = buildOverlayURL(
@@ -3794,9 +4311,15 @@ overlayForm.addEventListener("submit", (e) => {
   e.preventDefault();
   refreshOverlayURL();
 });
+function claimAuthHeaders() {
+  if (authState.authEnabled) {
+    return {};
+  }
+  return { "X-PixelParty-User": state.username };
+}
 function claimHeaders() {
   return {
-    "X-PixelParty-User": state.username,
+    ...claimAuthHeaders(),
     "Content-Type": "application/json"
   };
 }
@@ -3819,9 +4342,15 @@ async function fetchVisibleClaims() {
   }
 }
 async function fetchMyClaims() {
+  if (authState.authEnabled && !authState.authenticated) {
+    ownedClaim = null;
+    collabClaims = [];
+    renderClaimsModal();
+    return;
+  }
   try {
     const res = await fetch(`/api/claims?mine=1`, {
-      headers: { "X-PixelParty-User": state.username }
+      headers: claimAuthHeaders()
     });
     if (!res.ok) return;
     const data = await res.json();
@@ -3898,7 +4427,7 @@ async function removeClaimMember(claimId, username) {
   try {
     const res = await fetch(`/api/claims/${claimId}/members/${encodeURIComponent(username)}`, {
       method: "DELETE",
-      headers: { "X-PixelParty-User": state.username }
+      headers: claimAuthHeaders()
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -3920,6 +4449,16 @@ function makeRoleBadge(role) {
 }
 function renderClaimsModal() {
   claimDeleteConfirmRow.hidden = true;
+  if (authState.authEnabled && !authState.authenticated) {
+    claimsAuthNotice.hidden = false;
+    claimCreateCard.hidden = true;
+    myClaimOwned.hidden = true;
+    collabClaimsSection.hidden = true;
+    return;
+  }
+  claimsAuthNotice.hidden = true;
+  claimCreateCard.hidden = false;
+  const claimUser = effectiveClaimUser();
   const vp = viewportClaimBounds(state.camX, state.camY, state.viewW, state.viewH);
   claimVpPreview.textContent = `(${vp.minX}, ${vp.minY}) \u2192 (${vp.maxX}, ${vp.maxY}) \xB7 ${vp.width}\xD7${vp.height} centered on viewport`;
   const overlap = findOverlappingOtherClaim(
@@ -3928,14 +4467,23 @@ function renderClaimsModal() {
     vp.minY,
     vp.maxX,
     vp.maxY,
-    state.username
+    claimUser
   );
-  if (overlap) {
+  const starter = authState.starterBounds;
+  const starterLabel = starter?.tag ? `#${starter.tag}` : "the";
+  const starterVpOverlap = starter ? boundsOverlap(vp.minX, vp.minY, vp.maxX, vp.maxY, starter) : false;
+  if (starterVpOverlap) {
+    claimOverlapWarning.textContent = `Overlaps the public ${starterLabel} starter area \u2014 pan outside to claim.`;
+    claimOverlapWarning.hidden = false;
+    btnClaimViewport.disabled = true;
+  } else if (overlap) {
     claimOverlapWarning.textContent = `Overlaps ${overlap.owner}'s claim \u2014 pan to an unclaimed spot to claim here.`;
     claimOverlapWarning.hidden = false;
+    btnClaimViewport.disabled = false;
   } else {
     claimOverlapWarning.hidden = true;
     claimOverlapWarning.textContent = "";
+    btnClaimViewport.disabled = false;
   }
   if (ownedClaim) {
     const collabWarn = ownedClaim.members.length > 0 ? ` and remove ${ownedClaim.members.length} collaborator${ownedClaim.members.length === 1 ? "" : "s"}` : "";
@@ -3967,8 +4515,17 @@ function renderClaimsModal() {
     const maxX = sel.x + BigInt(sel.w - 1);
     const maxY = sel.y + BigInt(sel.h - 1);
     const tooBig = sel.w > MAX_CLAIM_W || sel.h > MAX_CLAIM_H;
-    claimSelPreview.textContent = tooBig ? `Selected ${sel.w}\xD7${sel.h} exceeds ${MAX_CLAIM_W}\xD7${MAX_CLAIM_H} maximum.` : `Ready to claim ${sel.w}\xD7${sel.h} at (${sel.x}, ${sel.y}) \u2192 (${maxX}, ${maxY})`;
-    btnClaimCreate.disabled = tooBig;
+    const starterSelOverlap = starter ? boundsOverlap(sel.x, sel.y, maxX, maxY, starter) : false;
+    if (tooBig) {
+      claimSelPreview.textContent = `Selected ${sel.w}\xD7${sel.h} exceeds ${MAX_CLAIM_W}\xD7${MAX_CLAIM_H} maximum.`;
+      btnClaimCreate.disabled = true;
+    } else if (starterSelOverlap) {
+      claimSelPreview.textContent = `Selection overlaps the public ${starterLabel} starter area and cannot be claimed.`;
+      btnClaimCreate.disabled = true;
+    } else {
+      claimSelPreview.textContent = `Ready to claim ${sel.w}\xD7${sel.h} at (${sel.x}, ${sel.y}) \u2192 (${maxX}, ${maxY})`;
+      btnClaimCreate.disabled = false;
+    }
   }
   if (ownedClaim) {
     myClaimOwned.hidden = false;
@@ -4015,7 +4572,7 @@ function renderClaimsModal() {
   } else {
     collabClaimsSection.hidden = false;
     for (const cl of collabClaims) {
-      const myRole = claimRoleForUser(cl, state.username);
+      const myRole = claimRoleForUser(cl, claimUser);
       const li = document.createElement("li");
       li.className = "collab-claim-item";
       const top = document.createElement("div");
@@ -4049,7 +4606,7 @@ function renderClaimsModal() {
       leaveBtn.textContent = "Leave";
       leaveBtn.setAttribute("aria-label", `Leave ${cl.owner}'s claim`);
       leaveBtn.addEventListener("click", () => {
-        void removeClaimMember(cl.id, state.username);
+        void removeClaimMember(cl.id, claimUser);
       });
       btns.append(jumpBtn, leaveBtn);
       top.append(titleSpan, btns);
@@ -4069,17 +4626,19 @@ function renderClaimsModal() {
             pubCheck.checked = !desired;
             return;
           }
-          showToast(desired ? `Anyone can now edit ${cl.owner}'s claim` : `${cl.owner}'s claim restricted to collaborators`);
+          showToast(
+            desired ? authState.authEnabled ? `Any signed-in Twitch user can now edit ${cl.owner}'s claim` : `Anyone can now edit ${cl.owner}'s claim` : `${cl.owner}'s claim restricted to collaborators`
+          );
         });
         const pubText = document.createElement("span");
-        pubText.textContent = "Allow anyone to edit this area";
+        pubText.textContent = authState.authEnabled ? "Allow any signed-in Twitch user to edit this area" : "Allow anyone to edit this area";
         pubLabel.append(pubCheck, pubText);
         li.appendChild(pubLabel);
         const subForm = document.createElement("form");
         subForm.className = "chat-form";
         const subInput = document.createElement("input");
         subInput.type = "text";
-        subInput.maxLength = 24;
+        subInput.maxLength = 25;
         subInput.required = true;
         subInput.placeholder = "Add editor username...";
         subInput.setAttribute("aria-label", `Add editor to ${cl.owner}'s claim`);
@@ -4248,7 +4807,7 @@ btnClaimDeleteConfirm.addEventListener("click", async () => {
   try {
     const res = await fetch(`/api/claims/${ownedClaim.id}`, {
       method: "DELETE",
-      headers: { "X-PixelParty-User": state.username }
+      headers: claimAuthHeaders()
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -4271,7 +4830,9 @@ optClaimPublicEdit.addEventListener("change", async () => {
     optClaimPublicEdit.checked = !desired;
     return;
   }
-  showToast(desired ? "Anyone can now edit your claim" : "Claim restricted to collaborators");
+  showToast(
+    desired ? authState.authEnabled ? "Any signed-in Twitch user can now edit your claim" : "Anyone can now edit your claim" : "Claim restricted to collaborators"
+  );
 });
 claimMemberForm.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -4415,26 +4976,109 @@ document.addEventListener("click", (e) => {
     closeClaimSearch();
   }
 });
-optShowClaims.checked = localStorage.getItem("pixelparty_show_claims") !== "0";
-initDialogFallbacks();
-initCopyCommandHandler();
-initToolbarRovingFallback(clipboardToolbar);
-buildPalette();
-selectTool("pencil");
-updateClipboardUI();
-populateExportViewport();
-populateOverlayFromViewport();
-void fetchMyClaims();
-var ro = new ResizeObserver(() => updateViewportDimensions());
-ro.observe(stageFrame);
-updateViewportDimensions();
-void applyHashLocation(window.location.hash);
-void refreshBookmarks();
-connectWS();
-if (!localStorage.getItem("pixelparty_username")) {
-  inputUsername.value = state.username;
-  userDialog.showModal();
+async function fetchMe() {
+  try {
+    const res = await fetch("/api/me");
+    if (!res.ok) return;
+    const data = await res.json();
+    authState.authEnabled = Boolean(data.authEnabled);
+    authState.authenticated = Boolean(data.authenticated);
+    authState.allowGuestDraw = data.allowGuestDraw !== false;
+    authState.user = data.user ?? null;
+    authState.starterBounds = parseStarterBounds(data.starterBounds);
+    authState.userKey = authState.user ? normalizeUserKey(authState.user.login) : "";
+  } catch {
+  }
 }
+function applyAuthUI() {
+  const publicEditLabel = authState.authEnabled ? "Allow any signed-in Twitch user to edit this area" : "Allow anyone to edit this area";
+  claimPublicEditLabel.textContent = publicEditLabel;
+  if (!authState.authEnabled) {
+    authControls.hidden = true;
+    btnUsername.hidden = false;
+    claimsAuthNotice.hidden = true;
+    claimCreateCard.hidden = false;
+    return;
+  }
+  authControls.hidden = false;
+  btnUsername.hidden = true;
+  if (authState.authenticated && authState.user) {
+    btnTwitchLogin.hidden = true;
+    twitchUserBar.hidden = false;
+    const label = authState.user.displayName || authState.user.login;
+    twitchDisplayName.textContent = label;
+    state.username = label;
+    if (isSafeAvatarURL(authState.user.avatarUrl)) {
+      twitchAvatar.src = authState.user.avatarUrl;
+      twitchAvatar.hidden = false;
+    } else {
+      twitchAvatar.hidden = true;
+      twitchAvatar.removeAttribute("src");
+    }
+  } else {
+    btnTwitchLogin.hidden = false;
+    twitchUserBar.hidden = true;
+    twitchAvatar.hidden = true;
+    twitchAvatar.removeAttribute("src");
+  }
+  renderClaimsModal();
+  updateGuestReadonlyBanner();
+}
+for (const loginLink of [btnTwitchLogin, btnClaimsTwitchLogin, btnBannerTwitchLogin]) {
+  const updateHref = () => {
+    loginLink.href = buildTwitchLoginURL(currentLocationHash());
+  };
+  loginLink.addEventListener("click", updateHref);
+  loginLink.addEventListener("pointerdown", updateHref);
+  loginLink.addEventListener("focus", updateHref);
+}
+btnBannerStarter.addEventListener("click", () => {
+  const sb = authState.starterBounds;
+  if (!sb) return;
+  navigateToHash(sb.tag ? `#${sb.tag}` : `#@${sb.centerX},${sb.centerY}`);
+});
+btnTwitchLogout.addEventListener("click", async () => {
+  btnTwitchLogout.disabled = true;
+  try {
+    await fetch("/auth/logout", { method: "POST" });
+  } catch {
+  }
+  window.location.reload();
+});
+async function initApp() {
+  optShowClaims.checked = localStorage.getItem("pixelparty_show_claims") !== "0";
+  initDialogFallbacks();
+  initPopoverFallback();
+  initCopyCommandHandler();
+  initToolbarRovingFallback(clipboardToolbar);
+  buildPalette();
+  selectTool("pencil");
+  selectBrushSize(state.brushSize);
+  updateClipboardUI();
+  await fetchMe();
+  const url = new URL(window.location.href);
+  if (url.searchParams.has("auth_error")) {
+    showToast("Twitch sign-in was cancelled or failed");
+    url.searchParams.delete("auth_error");
+    const clean = url.pathname + (url.searchParams.toString() ? `?${url.searchParams.toString()}` : "") + url.hash;
+    history.replaceState(null, "", clean);
+  }
+  applyAuthUI();
+  populateExportViewport();
+  populateOverlayFromViewport();
+  const ro = new ResizeObserver(() => updateViewportDimensions());
+  ro.observe(stageFrame);
+  updateViewportDimensions();
+  await applyHashLocation(window.location.hash);
+  void refreshBookmarks();
+  void fetchMyClaims();
+  connectWS();
+  if (!authState.authEnabled && !localStorage.getItem("pixelparty_username")) {
+    inputUsername.value = state.username;
+    userDialog.showModal();
+  }
+}
+void initApp();
 setInterval(() => {
   if (remoteCursors.size > 0) scheduleRender();
 }, 2e3);

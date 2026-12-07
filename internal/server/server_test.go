@@ -3,18 +3,24 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/mrpoundsign/pixelparty/internal/auth"
 	"github.com/mrpoundsign/pixelparty/internal/claims"
+	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/hub"
 	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/store"
@@ -480,5 +486,334 @@ func TestHTTPRateLimiting(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("disabled rate limit export #%d status = %d, want 200", i+1, rec.Code)
 		}
+	}
+}
+
+func TestZeroAuthMeAndDisabledAuthRoutes(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/me status = %d", rec.Code)
+	}
+	var me meResponseDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me.AuthEnabled || me.Authenticated || !me.AllowGuestDraw || me.StarterBounds != nil || me.User != nil {
+		t.Fatalf("unexpected zero-auth /api/me: %+v", me)
+	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected X-Frame-Options=DENY on /api/me")
+	}
+
+	rLogin := httptest.NewRequest(http.MethodGet, "/auth/twitch/login", nil)
+	recLogin := httptest.NewRecorder()
+	handler.ServeHTTP(recLogin, rLogin)
+	if recLogin.Code != http.StatusNotFound {
+		t.Fatalf("/auth/twitch/login when disabled got %d, want 404", recLogin.Code)
+	}
+}
+
+func TestAuthEnabledHTTPAndClaimsProtection(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "srv-auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cm, err := claims.New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := world.New(st, 64, time.Hour)
+	defer func() { _ = w.Close(context.Background()) }()
+
+	// Mock Twitch token + users server.
+	mockTwitch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok-abc",
+				"token_type":   "bearer",
+				"expires_in":   3600,
+			})
+		case "/helix/users":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]string{{
+					"id":                "555",
+					"login":             "alice_tv",
+					"display_name":      "Alice_TV",
+					"profile_image_url": "https://static-cdn.jtvnw.net/alice.png",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockTwitch.Close()
+
+	am := auth.New(st, auth.Config{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		BaseURL:      "https://pixelparty.mrpoundsign.com",
+		RedirectURI:  "https://pixelparty.mrpoundsign.com", // root-path callback
+		AuthorizeURL: mockTwitch.URL + "/oauth2/authorize",
+		TokenURL:     mockTwitch.URL + "/oauth2/token",
+		UsersAPIURL:  mockTwitch.URL + "/helix/users",
+	})
+
+	sb, scx, scy, stag, _ := coord.StarterBoundsForTag("welcome", 1024)
+	cm.SetNoClaimBounds(sb)
+	cfg := ratelimit.DefaultConfig()
+	cfg.HTTPWrite = ratelimit.Limit{Burst: 5, Rate: 0.01}
+
+	h := hub.New(w, st, hub.WithAuth(am), hub.WithStarterBounds(sb), hub.WithRateLimits(cfg))
+	h.SetClaims(cm)
+	defer h.Shutdown()
+
+	staticFS := fstest.MapFS{
+		"index.html":   {Data: []byte("<!doctype html><html><body>home</body></html>")},
+		"overlay.html": {Data: []byte("<!doctype html><html><body>overlay</body></html>")},
+	}
+	handler := New(w, h, st, cm, staticFS, WithAuth(am), WithStarterBounds(sb), WithStarterMeta(stag, scx, scy), WithAllowGuestDraw(true), WithRateLimits(cfg))
+
+	// 1. /api/me while signed out reports authEnabled=true and starterBounds centered on #welcome.
+	recMe := httptest.NewRecorder()
+	handler.ServeHTTP(recMe, httptest.NewRequest(http.MethodGet, "/api/me", nil))
+	var me meResponseDTO
+	if err := json.Unmarshal(recMe.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if !me.AuthEnabled || me.Authenticated || me.StarterBounds == nil ||
+		me.StarterBounds.Tag != "welcome" ||
+		me.StarterBounds.CenterX != "2886038437958220213" ||
+		me.StarterBounds.CenterY != "-3683138212370973039" {
+		t.Fatalf("unexpected /api/me: %+v", me)
+	}
+
+	// 2. Spoofed X-PixelParty-User without session cookie is rejected 401 on claims mutations & mine=1.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/claims?mine=1", ""},
+		{http.MethodPost, "/api/claims", `{"minX":"0","minY":"0","maxX":"10","maxY":"10"}`},
+		{http.MethodPatch, "/api/claims/1", `{"publicEdit":true}`},
+		{http.MethodDelete, "/api/claims/1", ""},
+		{http.MethodPut, "/api/claims/1/members", `{"username":"bob","role":"editor"}`},
+		{http.MethodDelete, "/api/claims/1/members/bob", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("X-PixelParty-User", "Alice_TV")
+		req.RemoteAddr = "198.51.100.1:1000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s unauthenticated status = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 3. Complete Twitch login + root-path callback flow.
+	loginReq := httptest.NewRequest(http.MethodGet, "/auth/twitch/login", nil)
+	loginReq.RemoteAddr = "198.51.100.2:1000"
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("login status = %d", loginRec.Code)
+	}
+	authLoc, _ := url.Parse(loginRec.Header().Get("Location"))
+	stateVal := authLoc.Query().Get("state")
+
+	var oauthCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if strings.Contains(c.Name, "oauth") {
+			oauthCookie = c
+		}
+	}
+
+	// Root "/" with code+state dispatches to callback when RedirectURI is root.
+	cbReq := httptest.NewRequest(http.MethodGet, "/?code=abc&state="+url.QueryEscape(stateVal), nil)
+	cbReq.RemoteAddr = "198.51.100.2:1000"
+	cbReq.AddCookie(oauthCookie)
+	cbRec := httptest.NewRecorder()
+	handler.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/" {
+		t.Fatalf("root callback got status=%d loc=%q body=%s", cbRec.Code, cbRec.Header().Get("Location"), cbRec.Body.String())
+	}
+	var sessCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if strings.Contains(c.Name, "session") {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || sessCookie.Value == "" {
+		t.Fatalf("missing session cookie after root callback")
+	}
+
+	// Normal "/" without code/state still serves index.html.
+	homeRec := httptest.NewRecorder()
+	handler.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if homeRec.Code != http.StatusOK || !bytes.Contains(homeRec.Body.Bytes(), []byte("home")) {
+		t.Fatalf("GET / got status=%d body=%s", homeRec.Code, homeRec.Body.String())
+	}
+
+	// /overlay omits X-Frame-Options so embeds work, while / sets X-Frame-Options: DENY.
+	ovRec := httptest.NewRecorder()
+	handler.ServeHTTP(ovRec, httptest.NewRequest(http.MethodGet, "/overlay/0,0/400x300", nil))
+	if ovRec.Header().Get("X-Frame-Options") != "" {
+		t.Fatalf("overlay should not set X-Frame-Options, got %q", ovRec.Header().Get("X-Frame-Options"))
+	}
+
+	// 4. Cross-site Sec-Fetch-Site rejected 403 even with valid session cookie.
+	crossPost := httptest.NewRequest(http.MethodPost, "/api/claims", strings.NewReader(`{"minX":"0","minY":"0","maxX":"10","maxY":"10"}`))
+	crossPost.AddCookie(sessCookie)
+	crossPost.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossPost.RemoteAddr = "198.51.100.2:1000"
+	crossRec := httptest.NewRecorder()
+	handler.ServeHTTP(crossRec, crossPost)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST /api/claims status = %d, want 403", crossRec.Code)
+	}
+
+	// 5. Claim overlapping starter area is rejected 409 Conflict even when authenticated.
+	starterClaimReq := httptest.NewRequest(http.MethodPost, "/api/claims", strings.NewReader(fmt.Sprintf(`{"minX":"%d","minY":"%d","maxX":"%d","maxY":"%d"}`, sb.MinX, sb.MinY, sb.MinX+10, sb.MinY+10)))
+	starterClaimReq.AddCookie(sessCookie)
+	starterClaimReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	starterClaimReq.RemoteAddr = "198.51.100.3:1000"
+	starterClaimRec := httptest.NewRecorder()
+	handler.ServeHTTP(starterClaimRec, starterClaimReq)
+	if starterClaimRec.Code != http.StatusConflict || !strings.Contains(starterClaimRec.Body.String(), "starter area") {
+		t.Fatalf("starter overlap claim got status=%d body=%s, want 409 starter area", starterClaimRec.Code, starterClaimRec.Body.String())
+	}
+
+	// 6. Authenticated session creates claim outside starter area owned by Twitch handle (ignoring spoofed header).
+	createReq := httptest.NewRequest(http.MethodPost, "/api/claims", strings.NewReader(`{"minX":"0","minY":"0","maxX":"10","maxY":"10"}`))
+	createReq.AddCookie(sessCookie)
+	createReq.Header.Set("X-PixelParty-User", "EvilSpoofer")
+	createReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	createReq.RemoteAddr = "198.51.100.3:1000"
+	createRec := httptest.NewRecorder()
+	handler.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("authenticated POST /api/claims status = %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created claimDTO
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Owner != "Alice_TV" {
+		t.Fatalf("claim owner = %q, want Alice_TV (never EvilSpoofer)", created.Owner)
+	}
+
+	mineReq := httptest.NewRequest(http.MethodGet, "/api/claims?mine=1", nil)
+	mineReq.AddCookie(sessCookie)
+	mineRec := httptest.NewRecorder()
+	handler.ServeHTTP(mineRec, mineReq)
+	if mineRec.Code != http.StatusOK || !bytes.Contains(mineRec.Body.Bytes(), []byte(`"Alice_TV"`)) {
+		t.Fatalf("authenticated mine=1 got %d: %s", mineRec.Code, mineRec.Body.String())
+	}
+
+	// 6. Rate limiting applies to /auth/twitch/login (burst 5 on same IP).
+	for i := 0; i < 5; i++ {
+		r := httptest.NewRequest(http.MethodGet, "/auth/twitch/login", nil)
+		r.RemoteAddr = "198.51.100.99:5555"
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, r)
+		if rr.Code != http.StatusFound {
+			t.Fatalf("auth login #%d status = %d", i+1, rr.Code)
+		}
+	}
+	rBlocked := httptest.NewRequest(http.MethodGet, "/auth/twitch/login", nil)
+	rBlocked.RemoteAddr = "198.51.100.99:5555"
+	rrBlocked := httptest.NewRecorder()
+	handler.ServeHTTP(rrBlocked, rBlocked)
+	if rrBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("auth login #6 status = %d, want 429", rrBlocked.Code)
+	}
+}
+
+func TestIndexHTMLAssetVersioning(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "srv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, err := claims.New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := world.New(st, 64, time.Hour)
+	h := hub.New(w, st)
+	h.SetClaims(cm)
+	t.Cleanup(func() {
+		h.Shutdown()
+		_ = w.Close(context.Background())
+		_ = st.Close()
+	})
+
+	cssV1 := []byte("body { color: red; }\n")
+	cssV2 := []byte("body { color: blue; }\n")
+	jsV1 := []byte("console.log('v1');\n")
+	svgV1 := []byte("<svg></svg>\n")
+	indexBytes := []byte(`<!doctype html><html><head><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/styles.css"></head><body><script type="module" src="/app.js"></script></body></html>`)
+
+	hash8 := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:4])
+	}
+
+	fs1 := fstest.MapFS{
+		"index.html":  {Data: indexBytes},
+		"favicon.svg": {Data: svgV1},
+		"styles.css":  {Data: cssV1},
+		"app.js":      {Data: jsV1},
+	}
+	srv1 := New(w, h, st, cm, fs1)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv1.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("Content-Type = %q, want text/html", ct)
+	}
+	wantSVG1 := fmt.Sprintf(`href="/favicon.svg?v=%s"`, hash8(svgV1))
+	wantCSS1 := fmt.Sprintf(`href="/styles.css?v=%s"`, hash8(cssV1))
+	wantJS1 := fmt.Sprintf(`src="/app.js?v=%s"`, hash8(jsV1))
+	body1 := rec.Body.String()
+	if !strings.Contains(body1, wantSVG1) {
+		t.Fatalf("GET / body missing %q: %s", wantSVG1, body1)
+	}
+	if !strings.Contains(body1, wantCSS1) {
+		t.Fatalf("GET / body missing %q: %s", wantCSS1, body1)
+	}
+	if !strings.Contains(body1, wantJS1) {
+		t.Fatalf("GET / body missing %q: %s", wantJS1, body1)
+	}
+
+	fs2 := fstest.MapFS{
+		"index.html":  {Data: indexBytes},
+		"favicon.svg": {Data: svgV1},
+		"styles.css":  {Data: cssV2},
+		"app.js":      {Data: jsV1},
+	}
+	srv2 := New(w, h, st, cm, fs2)
+	rec2 := httptest.NewRecorder()
+	srv2.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET / (v2) status = %d, want 200", rec2.Code)
+	}
+	wantCSS2 := fmt.Sprintf(`href="/styles.css?v=%s"`, hash8(cssV2))
+	if wantCSS2 == wantCSS1 {
+		t.Fatalf("expected distinct styles.css hashes")
+	}
+	if !strings.Contains(rec2.Body.String(), wantCSS2) {
+		t.Fatalf("GET / (v2) body missing %q: %s", wantCSS2, rec2.Body.String())
 	}
 }

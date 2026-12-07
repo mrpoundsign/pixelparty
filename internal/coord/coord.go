@@ -38,6 +38,140 @@ type RegionKey struct {
 	RY int64
 }
 
+// Bounds represents an inclusive 2D rectangular region in 64-bit world coordinates.
+type Bounds struct {
+	MinX int64
+	MinY int64
+	MaxX int64
+	MaxY int64
+}
+
+// Contains reports whether (x, y) lies inside b (inclusive).
+func (b Bounds) Contains(x, y int64) bool {
+	return x >= b.MinX && x <= b.MaxX && y >= b.MinY && y <= b.MaxY
+}
+
+// Width returns the horizontal pixel span of b.
+func (b Bounds) Width() int64 {
+	if b.MaxX < b.MinX {
+		return 0
+	}
+	diff := uint64(b.MaxX-b.MinX) + 1
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(diff)
+}
+
+// Height returns the vertical pixel span of b.
+func (b Bounds) Height() int64 {
+	if b.MaxY < b.MinY {
+		return 0
+	}
+	diff := uint64(b.MaxY-b.MinY) + 1
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(diff)
+}
+
+// ClampViewport clamps viewport dimensions and camera origin to fit completely inside b.
+func (b Bounds) ClampViewport(camX, camY int64, vw, vh uint16) (int64, int64, uint16, uint16) {
+	if vw < 1 {
+		vw = 1
+	}
+	if vh < 1 {
+		vh = 1
+	}
+	if w := b.Width(); w > 0 && int64(vw) > w {
+		vw = uint16(w)
+	}
+	if h := b.Height(); h > 0 && int64(vh) > h {
+		vh = uint16(h)
+	}
+	if camX < b.MinX {
+		camX = b.MinX
+	}
+	if maxCamX := b.MaxX - int64(vw) + 1; camX > maxCamX {
+		camX = maxCamX
+	}
+	if camY < b.MinY {
+		camY = b.MinY
+	}
+	if maxCamY := b.MaxY - int64(vh) + 1; camY > maxCamY {
+		camY = maxCamY
+	}
+	return camX, camY, vw, vh
+}
+
+func axisStarterBounds(center, size, half int64) (int64, int64) {
+	center = ClampWorld(center)
+	var minV int64
+	if center < MinWorld+half {
+		minV = MinWorld
+	} else {
+		minV = center - half
+	}
+	var maxV int64
+	if minV >= 0 {
+		if size-1 > MaxWorld-minV {
+			maxV = MaxWorld
+		} else {
+			maxV = minV + size - 1
+		}
+	} else {
+		distToMax := uint64(MaxWorld) - uint64(minV)
+		if uint64(size-1) > distToMax {
+			maxV = MaxWorld
+		} else {
+			maxV = minV + size - 1
+		}
+	}
+	return minV, maxV
+}
+
+// StarterBoundsAt returns a square starter bounding box centered on (centerX, centerY).
+// When size <= 0, starter bounds are disabled and the second return value is false.
+func StarterBoundsAt(centerX, centerY, size int64) (Bounds, bool) {
+	if size <= 0 {
+		return Bounds{}, false
+	}
+	half := size / 2
+	minX, maxX := axisStarterBounds(centerX, size, half)
+	minY, maxY := axisStarterBounds(centerY, size, half)
+	return Bounds{
+		MinX: minX,
+		MinY: minY,
+		MaxX: maxX,
+		MaxY: maxY,
+	}, true
+}
+
+// StarterBounds returns a square starter bounding box centered near (0, 0).
+// When size <= 0, starter bounds are disabled and the second return value is false.
+func StarterBounds(size int64) (Bounds, bool) {
+	return StarterBoundsAt(0, 0, size)
+}
+
+// StarterBoundsForTag returns a square starter bounding box centered on the hashed coordinates
+// of rawTag (or (0, 0) when rawTag is empty or invalid).
+func StarterBoundsForTag(rawTag string, size int64) (bounds Bounds, centerX, centerY int64, tag string, ok bool) {
+	if size <= 0 {
+		return Bounds{}, 0, 0, "", false
+	}
+	if strings.TrimSpace(rawTag) == "" {
+		b, bOK := StarterBoundsAt(0, 0, size)
+		return b, 0, 0, "", bOK
+	}
+	normTag, cx, cy, hOK := HashBookmark(rawTag)
+	if !hOK {
+		b, bOK := StarterBoundsAt(0, 0, size)
+		return b, 0, 0, "", bOK
+	}
+	b, bOK := StarterBoundsAt(cx, cy, size)
+	return b, cx, cy, normTag, bOK
+}
+
 // ClampWorld clamps v into the safe 64-bit world bounds [MinWorld, MaxWorld].
 func ClampWorld(v int64) int64 {
 	if v < MinWorld {

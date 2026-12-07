@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mrpoundsign/pixelparty/internal/auth"
 	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/hub"
@@ -27,13 +30,55 @@ func WithRateLimits(cfg ratelimit.Config) Option {
 	}
 }
 
+// WithAuth enables Twitch OAuth session endpoints and server-verified identity on Server.
+func WithAuth(am *auth.Manager) Option {
+	return func(s *Server) {
+		s.auth = am
+	}
+}
+
+// WithStarterBounds configures the starter bounds reported by /api/me when auth is enabled.
+func WithStarterBounds(b coord.Bounds) Option {
+	return func(s *Server) {
+		s.hasStarterBounds = true
+		s.starterBounds = b
+	}
+}
+
+// WithStarterMeta configures the starter area bookmark tag and center coordinates reported by /api/me.
+func WithStarterMeta(tag string, centerX, centerY int64) Option {
+	return func(s *Server) {
+		s.hasStarterMeta = true
+		s.starterTag = tag
+		s.starterCenterX = centerX
+		s.starterCenterY = centerY
+	}
+}
+
+// WithAllowGuestDraw configures whether unauthenticated guests can draw and chat when auth is enabled.
+func WithAllowGuestDraw(allow bool) Option {
+	return func(s *Server) {
+		s.allowGuestDraw = allow
+	}
+}
+
 type Server struct {
 	world  *world.World
 	hub    *hub.Hub
 	store  *store.Store
 	claims *claims.Manager
-	static fs.FS
-	mux    *http.ServeMux
+	auth      *auth.Manager
+	static    fs.FS
+	indexHTML []byte
+	mux       *http.ServeMux
+
+	hasStarterBounds bool
+	starterBounds    coord.Bounds
+	hasStarterMeta   bool
+	starterTag       string
+	starterCenterX   int64
+	starterCenterY   int64
+	allowGuestDraw   bool
 
 	rlCfg         ratelimit.Config
 	exportLimiter *ratelimit.KeyedLimiter
@@ -45,13 +90,14 @@ type Server struct {
 
 func New(w *world.World, h *hub.Hub, st *store.Store, cm *claims.Manager, staticFS fs.FS, opts ...Option) http.Handler {
 	s := &Server{
-		world:  w,
-		hub:    h,
-		store:  st,
-		claims: cm,
-		static: staticFS,
-		mux:    http.NewServeMux(),
-		rlCfg:  ratelimit.DefaultConfig(),
+		world:          w,
+		hub:            h,
+		store:          st,
+		claims:         cm,
+		static:         staticFS,
+		mux:            http.NewServeMux(),
+		allowGuestDraw: true,
+		rlCfg:          ratelimit.DefaultConfig(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -67,8 +113,38 @@ func New(w *world.World, h *hub.Hub, st *store.Store, cm *claims.Manager, static
 			s.exportSem = make(chan struct{}, s.rlCfg.MaxConcurrentExports)
 		}
 	}
+	s.indexHTML = buildVersionedIndex(staticFS)
 	s.routes()
 	return withSecurityHeaders(s.mux)
+}
+
+func buildVersionedIndex(staticFS fs.FS) []byte {
+	if staticFS == nil {
+		return nil
+	}
+	raw, err := fs.ReadFile(staticFS, "index.html")
+	if err != nil {
+		return nil
+	}
+	shortHash := func(name string) string {
+		data, err := fs.ReadFile(staticFS, name)
+		if err != nil {
+			return ""
+		}
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:4])
+	}
+	html := string(raw)
+	if h := shortHash("favicon.svg"); h != "" {
+		html = strings.ReplaceAll(html, `href="/favicon.svg"`, `href="/favicon.svg?v=`+h+`"`)
+	}
+	if h := shortHash("styles.css"); h != "" {
+		html = strings.ReplaceAll(html, `href="/styles.css"`, `href="/styles.css?v=`+h+`"`)
+	}
+	if h := shortHash("app.js"); h != "" {
+		html = strings.ReplaceAll(html, `src="/app.js"`, `src="/app.js?v=`+h+`"`)
+	}
+	return []byte(html)
 }
 
 func (s *Server) checkLimit(w http.ResponseWriter, r *http.Request, lim *ratelimit.KeyedLimiter) bool {
@@ -93,8 +169,16 @@ func (s *Server) limit(lim *ratelimit.KeyedLimiter, next http.HandlerFunc) http.
 	}
 }
 
+func (s *Server) authEnabled() bool {
+	return s != nil && s.auth != nil && s.auth.Enabled()
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /ws", s.hub.HandleWS)
+	s.mux.HandleFunc("GET /api/me", s.limit(s.readLimiter, s.handleMe))
+	s.mux.HandleFunc("GET /auth/twitch/login", s.limit(s.writeLimiter, s.handleTwitchLogin))
+	s.mux.HandleFunc("GET /auth/twitch/callback", s.limit(s.writeLimiter, s.handleTwitchCallback))
+	s.mux.HandleFunc("POST /auth/logout", s.limit(s.writeLimiter, s.handleLogout))
 	s.mux.HandleFunc("GET /api/chunk", s.limit(s.readLimiter, s.handleChunk))
 	s.mux.HandleFunc("GET /api/export", s.limit(s.exportLimiter, s.handleExport))
 	s.mux.HandleFunc("GET /api/bookmark", s.handleBookmark)
@@ -109,13 +193,37 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /overlay", s.limit(s.staticLimiter, s.handleOverlayPage))
 	s.mux.HandleFunc("GET /overlay/{rest...}", s.limit(s.staticLimiter, s.handleOverlayPage))
+
+	var fileSrv http.Handler
 	if s.static != nil {
-		fileSrv := http.FileServerFS(s.static)
-		s.mux.Handle("GET /", s.limit(s.staticLimiter, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "no-cache")
-			fileSrv.ServeHTTP(w, r)
-		}))
+		fileSrv = http.FileServerFS(s.static)
 	}
+	s.mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.authEnabled() && s.auth.CallbackIsRoot() && r.URL.Path == "/" {
+			q := r.URL.Query()
+			if (q.Has("code") && q.Has("state")) || q.Has("error") {
+				s.limit(s.writeLimiter, s.handleTwitchCallback)(w, r)
+				return
+			}
+		}
+		if fileSrv == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.limit(s.staticLimiter, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-cache")
+			if (r.URL.Path == "/" || r.URL.Path == "/index.html") && len(s.indexHTML) > 0 {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Content-Length", strconv.Itoa(len(s.indexHTML)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(s.indexHTML)
+				}
+				return
+			}
+			fileSrv.ServeHTTP(w, r)
+		})(w, r)
+	}))
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -123,9 +231,96 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		// Do not alter WebSocket upgrade response headers unnecessarily, though harmless.
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; style-src 'self'; script-src 'self'")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+		if r.URL.Path == "/overlay" || strings.HasPrefix(r.URL.Path, "/overlay/") {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data: https://static-cdn.jtvnw.net; connect-src 'self' ws: wss:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'")
+		} else {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data: https://static-cdn.jtvnw.net; connect-src 'self' ws: wss:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+			w.Header().Set("X-Frame-Options", "DENY")
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+type starterBoundsDTO struct {
+	MinX    string `json:"minX"`
+	MinY    string `json:"minY"`
+	MaxX    string `json:"maxX"`
+	MaxY    string `json:"maxY"`
+	CenterX string `json:"centerX"`
+	CenterY string `json:"centerY"`
+	Tag     string `json:"tag,omitempty"`
+}
+
+type meResponseDTO struct {
+	AuthEnabled    bool              `json:"authEnabled"`
+	Authenticated  bool              `json:"authenticated"`
+	AllowGuestDraw bool              `json:"allowGuestDraw"`
+	User           *auth.User        `json:"user"`
+	StarterBounds  *starterBoundsDTO `json:"starterBounds"`
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	if !s.authEnabled() {
+		writeJSON(w, http.StatusOK, meResponseDTO{
+			AuthEnabled:    false,
+			Authenticated:  false,
+			AllowGuestDraw: true,
+			User:           nil,
+			StarterBounds:  nil,
+		})
+		return
+	}
+	user, ok := s.auth.AuthenticateRequest(r)
+	var sb *starterBoundsDTO
+	if s.hasStarterBounds {
+		cx := s.starterBounds.MinX + s.starterBounds.Width()/2
+		cy := s.starterBounds.MinY + s.starterBounds.Height()/2
+		if s.hasStarterMeta {
+			cx = s.starterCenterX
+			cy = s.starterCenterY
+		}
+		sb = &starterBoundsDTO{
+			MinX:    strconv.FormatInt(s.starterBounds.MinX, 10),
+			MinY:    strconv.FormatInt(s.starterBounds.MinY, 10),
+			MaxX:    strconv.FormatInt(s.starterBounds.MaxX, 10),
+			MaxY:    strconv.FormatInt(s.starterBounds.MaxY, 10),
+			CenterX: strconv.FormatInt(cx, 10),
+			CenterY: strconv.FormatInt(cy, 10),
+			Tag:     s.starterTag,
+		}
+	}
+	writeJSON(w, http.StatusOK, meResponseDTO{
+		AuthEnabled:    true,
+		Authenticated:  ok,
+		AllowGuestDraw: s.allowGuestDraw,
+		User:           user,
+		StarterBounds:  sb,
+	})
+}
+
+func (s *Server) handleTwitchLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.authEnabled() {
+		writeJSONError(w, http.StatusNotFound, "twitch auth not enabled")
+		return
+	}
+	s.auth.HandleLogin(w, r)
+}
+
+func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.authEnabled() {
+		writeJSONError(w, http.StatusNotFound, "twitch auth not enabled")
+		return
+	}
+	s.auth.HandleCallback(w, r)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if !s.authEnabled() {
+		writeJSONError(w, http.StatusNotFound, "twitch auth not enabled")
+		return
+	}
+	s.auth.HandleLogout(w, r)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -358,6 +553,30 @@ func callerUsername(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("user"))
 }
 
+func (s *Server) checkSameOriginFetch(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Add("Vary", "Sec-Fetch-Site")
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		writeJSONError(w, http.StatusForbidden, "cross-site request rejected")
+		return false
+	}
+	return true
+}
+
+func (s *Server) resolveCaller(r *http.Request) (string, bool) {
+	if s.authEnabled() {
+		u, ok := s.auth.AuthenticateRequest(r)
+		if !ok || u == nil {
+			return "", false
+		}
+		return u.Handle(), true
+	}
+	u := callerUsername(r)
+	if _, key := claims.NormalizeUser(u); key == "" {
+		return "", false
+	}
+	return u, true
+}
+
 func writeClaimError(w http.ResponseWriter, err error) {
 	var overlapErr *store.OverlapError
 	switch {
@@ -374,7 +593,8 @@ func writeClaimError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrAlreadyHasClaim),
 		errors.As(err, &overlapErr),
-		errors.Is(err, claims.ErrTooManyMembers):
+		errors.Is(err, claims.ErrTooManyMembers),
+		errors.Is(err, claims.ErrProtectedArea):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	default:
 		writeJSONError(w, http.StatusInternalServerError, "claim operation failed")
@@ -398,7 +618,17 @@ func (s *Server) handleClaimsGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Get("mine") == "1" {
-		user := callerUsername(r)
+		var user string
+		if s.authEnabled() {
+			var ok bool
+			user, ok = s.resolveCaller(r)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+		} else {
+			user = callerUsername(r)
+		}
 		owned, collab := s.claims.ForUser(user)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"owned":         toClaimDTO(owned),
@@ -453,10 +683,23 @@ func (s *Server) handleClaimsCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "claims unavailable")
 		return
 	}
-	user := callerUsername(r)
-	if _, key := claims.NormalizeUser(user); key == "" {
-		writeJSONError(w, http.StatusBadRequest, "username header required")
-		return
+	var user string
+	if s.authEnabled() {
+		if !s.checkSameOriginFetch(w, r) {
+			return
+		}
+		var ok bool
+		user, ok = s.resolveCaller(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	} else {
+		user = callerUsername(r)
+		if _, key := claims.NormalizeUser(user); key == "" {
+			writeJSONError(w, http.StatusBadRequest, "username header required")
+			return
+		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)
@@ -502,6 +745,20 @@ func (s *Server) handleClaimsUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "claims unavailable")
 		return
 	}
+	var caller string
+	if s.authEnabled() {
+		if !s.checkSameOriginFetch(w, r) {
+			return
+		}
+		var ok bool
+		caller, ok = s.resolveCaller(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	} else {
+		caller = callerUsername(r)
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeJSONError(w, http.StatusBadRequest, "invalid claim id")
@@ -515,7 +772,7 @@ func (s *Server) handleClaimsUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	cl, err := s.claims.SetPublicEdit(r.Context(), id, callerUsername(r), *req.PublicEdit)
+	cl, err := s.claims.SetPublicEdit(r.Context(), id, caller, *req.PublicEdit)
 	if err != nil {
 		writeClaimError(w, err)
 		return
@@ -531,12 +788,26 @@ func (s *Server) handleClaimsDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "claims unavailable")
 		return
 	}
+	var caller string
+	if s.authEnabled() {
+		if !s.checkSameOriginFetch(w, r) {
+			return
+		}
+		var ok bool
+		caller, ok = s.resolveCaller(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	} else {
+		caller = callerUsername(r)
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeJSONError(w, http.StatusBadRequest, "invalid claim id")
 		return
 	}
-	if err := s.claims.Delete(r.Context(), id, callerUsername(r)); err != nil {
+	if err := s.claims.Delete(r.Context(), id, caller); err != nil {
 		writeClaimError(w, err)
 		return
 	}
@@ -550,6 +821,20 @@ func (s *Server) handleClaimMemberSet(w http.ResponseWriter, r *http.Request) {
 	if s.claims == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "claims unavailable")
 		return
+	}
+	var caller string
+	if s.authEnabled() {
+		if !s.checkSameOriginFetch(w, r) {
+			return
+		}
+		var ok bool
+		caller, ok = s.resolveCaller(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	} else {
+		caller = callerUsername(r)
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -565,7 +850,7 @@ func (s *Server) handleClaimMemberSet(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	cl, err := s.claims.SetMember(r.Context(), id, callerUsername(r), req.Username, req.Role)
+	cl, err := s.claims.SetMember(r.Context(), id, caller, req.Username, req.Role)
 	if err != nil {
 		writeClaimError(w, err)
 		return
@@ -581,13 +866,27 @@ func (s *Server) handleClaimMemberDelete(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusServiceUnavailable, "claims unavailable")
 		return
 	}
+	var caller string
+	if s.authEnabled() {
+		if !s.checkSameOriginFetch(w, r) {
+			return
+		}
+		var ok bool
+		caller, ok = s.resolveCaller(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+	} else {
+		caller = callerUsername(r)
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeJSONError(w, http.StatusBadRequest, "invalid claim id")
 		return
 	}
 	target := r.PathValue("username")
-	cl, err := s.claims.RemoveMember(r.Context(), id, callerUsername(r), target)
+	cl, err := s.claims.RemoveMember(r.Context(), id, caller, target)
 	if err != nil {
 		writeClaimError(w, err)
 		return

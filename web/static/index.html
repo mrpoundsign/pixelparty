@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>PixelParty — Infinite 64-bit Shared Canvas</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -32,6 +34,14 @@
       <button type="button" id="btn-username" class="ghost-btn" command="show-modal" commandfor="user-dialog">
         <span id="username-label">Artist</span>
       </button>
+      <div id="auth-controls" class="auth-controls" hidden>
+        <a id="btn-twitch-login" class="twitch-btn" href="/auth/twitch/login">Sign in with Twitch</a>
+        <div id="twitch-user-bar" class="twitch-user-bar" hidden>
+          <img id="twitch-avatar" class="twitch-avatar" alt="" width="24" height="24" referrerpolicy="no-referrer" hidden>
+          <span id="twitch-display-name" class="twitch-name"></span>
+          <button type="button" id="btn-twitch-logout" class="ghost-btn">Log out</button>
+        </div>
+      </div>
       <button type="button" id="btn-claims-open" class="ghost-btn" command="show-modal" commandfor="claims-dialog" title="Manage your plot claim and RBAC permissions">
         Claims
       </button>
@@ -48,63 +58,6 @@
   </header>
 
   <main class="workspace">
-    <aside class="tool-rail" aria-label="Drawing tools and palette">
-      <section class="panel-group">
-        <h2 class="panel-heading">Tools</h2>
-        <div class="tool-grid" role="group" aria-label="Canvas tools">
-          <button type="button" class="tool-btn is-active" data-tool="pencil" aria-pressed="true" title="Pencil (P)">Pencil</button>
-          <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false" title="Eraser (E)">Eraser</button>
-          <button type="button" class="tool-btn" data-tool="line" aria-pressed="false" title="Line (L) — hold Shift to snap 45°">Line</button>
-          <button type="button" class="tool-btn" data-tool="rect" aria-pressed="false" title="Square / Rect (R) — hold Shift for square">Square</button>
-          <button type="button" class="tool-btn" data-tool="circle" aria-pressed="false" title="Circle / Ellipse (C) — hold Shift for circle">Circle</button>
-          <button type="button" class="tool-btn" data-tool="eyedropper" aria-pressed="false" title="Eyedropper (I / Alt+Click)">Pick</button>
-          <button type="button" class="tool-btn" data-tool="pan" aria-pressed="false" title="Pan (H / Space+Drag / Right-Drag)">Pan</button>
-          <button type="button" class="tool-btn" data-tool="select" aria-pressed="false" title="Marquee Select (S / X) — Copy, Cut, Paste, or Export">Select</button>
-        </div>
-
-        <div class="checkbox-row">
-          <input type="checkbox" id="opt-fill">
-          <label for="opt-fill">Fill shapes</label>
-        </div>
-      </section>
-
-      <section class="panel-group">
-        <h2 class="panel-heading">Brush Size</h2>
-        <div class="size-row" role="group" aria-label="Brush size">
-          <button type="button" class="size-btn is-active" data-size="1" aria-pressed="true">1</button>
-          <button type="button" class="size-btn" data-size="2" aria-pressed="false">2</button>
-          <button type="button" class="size-btn" data-size="4" aria-pressed="false">4</button>
-          <button type="button" class="size-btn" data-size="6" aria-pressed="false">6</button>
-        </div>
-      </section>
-
-      <section class="panel-group">
-        <h2 class="panel-heading">Color</h2>
-        <div class="color-controls">
-          <input type="color" id="color-picker" value="#1e293b" aria-label="Choose color">
-          <input type="text" id="color-hex" value="#1e293b" maxlength="7" aria-label="Hex color code" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-        <div id="palette-swatches" class="swatch-grid" role="group" aria-label="Color palette"></div>
-      </section>
-
-      <section class="panel-group">
-        <h2 class="panel-heading">View</h2>
-        <div class="zoom-row">
-          <button type="button" id="btn-zoom-out" class="ghost-btn" title="Zoom out (-)">−</button>
-          <span id="zoom-label" class="mono-readout">8×</span>
-          <button type="button" id="btn-zoom-in" class="ghost-btn" title="Zoom in (+)">+</button>
-        </div>
-        <div class="checkbox-row">
-          <input type="checkbox" id="opt-grid" checked>
-          <label for="opt-grid">Pixel grid (≥4×)</label>
-        </div>
-        <div class="checkbox-row">
-          <input type="checkbox" id="opt-show-claims" checked>
-          <label for="opt-show-claims">Show claims</label>
-        </div>
-      </section>
-    </aside>
-
     <section class="stage-column" aria-label="Pixel canvas viewport">
       <div id="clipboard-toolbar" class="clipboard-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Selection and stamp actions" aria-controls="pixel-canvas">
         <div class="toolbar-group" role="group" aria-label="Selection actions">
@@ -132,7 +85,96 @@
       <div id="stage-frame" class="stage-frame">
         <canvas id="pixel-canvas" width="800" height="600" aria-label="Interactive pixel canvas"></canvas>
         <canvas id="overlay-canvas" width="800" height="600" aria-hidden="true"></canvas>
+        <div id="guest-readonly-banner" class="guest-banner" role="status" aria-live="polite" hidden>
+          <span id="guest-banner-text">Viewing read-only — Sign in with Twitch to draw here</span>
+          <a id="btn-banner-twitch-login" class="twitch-btn twitch-btn-sm" href="/auth/twitch/login">Sign in with Twitch</a>
+          <button type="button" id="btn-banner-starter" class="ghost-btn">Go to #welcome</button>
+        </div>
+        <div id="canvas-quick-controls" class="canvas-quick-controls" role="group" aria-label="Quick drawing tools and color">
+          <button type="button" id="btn-canvas-tool" class="canvas-chip" popovertarget="canvas-tool-popover" aria-label="Choose tool and brush size">
+            <span id="canvas-tool-icon" class="canvas-chip-icon" aria-hidden="true"></span>
+            <span id="canvas-tool-size" class="canvas-chip-badge">1px</span>
+          </button>
+          <button type="button" id="btn-canvas-color" class="canvas-chip" popovertarget="canvas-color-popover" aria-label="Choose drawing color">
+            <span id="canvas-color-swatch" class="canvas-color-dot" aria-hidden="true"></span>
+          </button>
+        </div>
         <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+      </div>
+
+      <div id="canvas-tool-popover" popover="auto" class="canvas-popover" aria-label="Drawing tools and brush size">
+        <div class="canvas-popover-header">
+          <span class="panel-heading">Tools &amp; Brush</span>
+          <div class="popover-zoom-row">
+            <button type="button" id="btn-zoom-out" class="ghost-btn" title="Zoom out (-)" aria-label="Zoom out">−</button>
+            <span id="zoom-label" class="mono-readout">8×</span>
+            <button type="button" id="btn-zoom-in" class="ghost-btn" title="Zoom in (+)" aria-label="Zoom in">+</button>
+          </div>
+        </div>
+        <div id="canvas-tool-grid" class="tool-grid" role="group" aria-label="Canvas tools">
+          <button type="button" class="tool-btn is-active" data-tool="pencil" aria-pressed="true" title="Pencil (P / B)">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3Z"/></svg>
+            <span class="tool-label">Pencil</span>
+            <kbd class="tool-key">P</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false" title="Eraser (E)">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 13h6.5"/><path d="M9.6 3.1a1.4 1.4 0 0 1 2 0l1.8 1.8a1.4 1.4 0 0 1 0 2L7.7 12.6a1.4 1.4 0 0 1-1 .4H4.8L2.6 10.8a1.4 1.4 0 0 1 0-2Z"/></svg>
+            <span class="tool-label">Eraser</span>
+            <kbd class="tool-key">E</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="line" aria-pressed="false" title="Line (L) — hold Shift to snap 45°">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="13" x2="13" y2="3"/><circle cx="3" cy="13" r="1.2" fill="currentColor"/><circle cx="13" cy="3" r="1.2" fill="currentColor"/></svg>
+            <span class="tool-label">Line</span>
+            <kbd class="tool-key">L</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="rect" aria-pressed="false" title="Square / Rect (R) — hold Shift for square">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1"/></svg>
+            <span class="tool-label">Square</span>
+            <kbd class="tool-key">R</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="circle" aria-pressed="false" title="Circle / Ellipse (C) — hold Shift for circle">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.25"/></svg>
+            <span class="tool-label">Circle</span>
+            <kbd class="tool-key">C</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="eyedropper" aria-pressed="false" title="Eyedropper (I / Alt+Click)">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 2.4a1.6 1.6 0 0 1 2.2 2.2l-1.9 1.9 0.8 0.8-1.1 1.1-0.8-0.8-4.4 4.4-2.4 0.8 0.8-2.4 4.4-4.4-0.8-0.8 1.1-1.1 0.8 0.8Z"/></svg>
+            <span class="tool-label">Pick</span>
+            <kbd class="tool-key">I</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="pan" aria-pressed="false" title="Pan (H / Space+Drag / Right-Drag)">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v12M2 8h12M6 4l2-2 2 2M6 12l2 2 2-2M4 6 2 8l2 2M12 6l2 2-2 2"/></svg>
+            <span class="tool-label">Pan</span>
+            <kbd class="tool-key">H</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="select" aria-pressed="false" title="Marquee Select (S / M / X) — Copy, Cut, Paste, or Export">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1" stroke-dasharray="2.5 2"/></svg>
+            <span class="tool-label">Select</span>
+            <kbd class="tool-key">S</kbd>
+          </button>
+        </div>
+        <div class="size-row" role="group" aria-label="Brush size">
+          <button type="button" class="size-btn is-active" data-size="1" aria-pressed="true" title="Brush size 1 (Key 1 or [ / ])">1</button>
+          <button type="button" class="size-btn" data-size="2" aria-pressed="false" title="Brush size 2 (Key 2 or [ / ])">2</button>
+          <button type="button" class="size-btn" data-size="4" aria-pressed="false" title="Brush size 4 (Key 3 or [ / ])">4</button>
+          <button type="button" class="size-btn" data-size="6" aria-pressed="false" title="Brush size 6 (Key 4 or [ / ])">6</button>
+        </div>
+        <div class="popover-toggles">
+          <label class="popover-check"><input type="checkbox" id="opt-fill"><span>Fill shapes</span><kbd class="tool-key">F</kbd></label>
+          <label class="popover-check"><input type="checkbox" id="opt-grid" checked><span>Pixel grid (≥4×)</span><kbd class="tool-key">G</kbd></label>
+          <label class="popover-check"><input type="checkbox" id="opt-show-claims" checked><span>Show claims</span></label>
+        </div>
+      </div>
+
+      <div id="canvas-color-popover" popover="auto" class="canvas-popover" aria-label="Drawing colors">
+        <div class="canvas-popover-header">
+          <span class="panel-heading">Color</span>
+        </div>
+        <div class="color-controls">
+          <input type="color" id="color-picker" value="#1e293b" aria-label="Choose custom color">
+          <input type="text" id="color-hex" value="#1e293b" maxlength="7" aria-label="Hex color code" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <div id="palette-swatches" class="swatch-grid popover-swatch-grid" role="group" aria-label="Color palette"></div>
       </div>
 
       <footer class="telemetry-bar">
@@ -176,8 +218,8 @@
           <button type="button" class="link-btn" command="show-modal" commandfor="jump-dialog">Jump</button>
         </div>
         <div class="bookmark-pills" id="quick-bookmarks">
-          <a href="#" class="bm-chip" data-hash="">#origin</a>
           <a href="#welcome" class="bm-chip" data-hash="#welcome">#welcome</a>
+          <a href="#@0,0" class="bm-chip" data-hash="#@0,0">#origin</a>
           <a href="#pixelparty" class="bm-chip" data-hash="#pixelparty">#pixelparty</a>
         </div>
         <ul id="recent-bookmarks" class="bookmark-list" aria-label="Popular bookmarks"></ul>
@@ -209,8 +251,8 @@
     </div>
     <form id="user-form" class="dialog-form">
       <div class="field">
-        <label for="input-username">Display name (1–24 characters)</label>
-        <input type="text" id="input-username" name="username" maxlength="24" required autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" autofocus>
+        <label for="input-username">Display name (1–25 characters)</label>
+        <input type="text" id="input-username" name="username" maxlength="25" required autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" autofocus>
         <span class="hint">Used for regional chat and live cursor labels.</span>
       </div>
       <div class="dialog-actions">
@@ -404,6 +446,14 @@
     </div>
 
     <div class="claims-dialog-body">
+      <section id="claims-auth-notice" class="claim-card claims-auth-notice" hidden>
+        <h3 class="claim-section-title">Sign in with Twitch to Claim Land</h3>
+        <p class="hint">Verified Twitch accounts can claim a 512×512 plot, invite collaborators, and draw across the full 64-bit world.</p>
+        <div class="claim-actions-row">
+          <a id="btn-claims-twitch-login" class="twitch-btn" href="/auth/twitch/login">Sign in with Twitch</a>
+        </div>
+      </section>
+
       <p class="hint">Each artist can own 1 non-overlapping claim (512×512 centered on your current viewport, or a smaller custom selection). Claiming at a new location warns and overwrites your existing claim.</p>
 
       <section id="claim-create-card" class="claim-card">
@@ -446,14 +496,14 @@
 
         <label class="claim-public-toggle">
           <input type="checkbox" id="opt-claim-public-edit">
-          <span>Allow anyone to edit this area</span>
+          <span id="claim-public-edit-label">Allow anyone to edit this area</span>
         </label>
 
         <form id="claim-member-form" class="claim-member-form">
           <div class="field-row">
             <div class="field">
               <label for="input-claim-member">Collaborator username</label>
-              <input type="text" id="input-claim-member" name="username" maxlength="24" placeholder="Username" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <input type="text" id="input-claim-member" name="username" maxlength="25" placeholder="Username" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
             </div>
             <div class="field">
               <label for="input-claim-role">Role</label>
@@ -493,12 +543,11 @@
     </div>
     <div class="help-body">
       <ul class="help-list">
-        <li><strong>Draw:</strong> Left-click or drag with Pencil, Eraser, Line, Square, or Circle.</li>
+        <li><strong>Tools &amp; Hotkeys:</strong> Pencil (<kbd>P</kbd>/<kbd>B</kbd>), Eraser (<kbd>E</kbd>), Line (<kbd>L</kbd>), Square (<kbd>R</kbd>), Circle (<kbd>C</kbd>), Eyedropper (<kbd>I</kbd> or <kbd>Alt</kbd>+click), Pan (<kbd>H</kbd>), Select (<kbd>S</kbd>/<kbd>M</kbd>/<kbd>X</kbd>), Toggle Fill (<kbd>F</kbd>), Toggle Grid (<kbd>G</kbd>), Brush Size (<kbd>1</kbd>–<kbd>4</kbd> or <kbd>[</kbd> / <kbd>]</kbd>), Help (<kbd>?</kbd>).</li>
         <li><strong>Constrain Shapes:</strong> Hold <kbd>Shift</kbd> while dragging Line (45° snap), Square, or Circle.</li>
         <li><strong>Pan:</strong> Hold <kbd>Space</kbd> + drag, Middle-click drag, Right-click drag, Pan tool (<kbd>H</kbd>), or Arrow keys.</li>
-        <li><strong>Zoom:</strong> Mouse wheel or <kbd>+</kbd> / <kbd>-</kbd> (viewport capped at 800×600 pixels).</li>
-        <li><strong>Eyedropper:</strong> Press <kbd>I</kbd> or hold <kbd>Alt</kbd> + click any pixel.</li>
-        <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (or <kbd>X</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em> / <em>Overlay</em>.</li>
+        <li><strong>Zoom &amp; Pinch:</strong> Pinch with two fingers (or drag with two fingers to pan), mouse wheel, or <kbd>+</kbd> / <kbd>-</kbd> (viewport capped at 800×600 pixels).</li>
+        <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (<kbd>M</kbd>/<kbd>X</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em> / <em>Overlay</em>.</li>
         <li><strong>Paste Ghost Stamp:</strong> Press <kbd>Ctrl+V</kbd> (or click <em>Paste</em>) to float a ghost preview under your cursor; click (or touch-drag and release) to stamp repeatedly. Flip/Rotate or toggle <em>Skip White</em> in the bar; press <kbd>Esc</kbd> to exit.</li>
         <li><strong>Hashtag Bookmarks:</strong> Visit <code>/#anyword</code> in the URL bar to hash deterministically into 64-bit world space.</li>
         <li><strong>Live Overlay (OBS / Screens):</strong> Drag any selection and click <em>Overlay</em>, pick <em>Claim</em> in the Overlay dialog to track your personal claim, or visit <code>/overlay/&lt;tag&gt;/&lt;W&gt;x&lt;H&gt;</code>, <code>/overlay/&lt;x0&gt;,&lt;y0&gt;..&lt;x1&gt;,&lt;y1&gt;</code>, or <code>/overlay/claim/&lt;user&gt;</code> for a live read-only view up to 1920×1080.</li>

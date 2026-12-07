@@ -67,6 +67,26 @@ CREATE TABLE IF NOT EXISTS claim_members (
 	PRIMARY KEY (claim_id, user_key),
 	FOREIGN KEY (claim_id) REFERENCES claims(id) ON DELETE CASCADE
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS users (
+	twitch_id    TEXT PRIMARY KEY,
+	login        TEXT NOT NULL,
+	display_name TEXT NOT NULL,
+	avatar_url   TEXT NOT NULL,
+	created_at   INTEGER NOT NULL,
+	updated_at   INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash TEXT PRIMARY KEY,
+	twitch_id  TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	created_at INTEGER NOT NULL,
+	FOREIGN KEY (twitch_id) REFERENCES users(twitch_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_twitch_id ON sessions (twitch_id);
 `
 
 var (
@@ -135,6 +155,22 @@ type Bookmark struct {
 	Y           int64
 	Visits      int64
 	LastVisited int64
+}
+
+type UserRecord struct {
+	TwitchID    string
+	Login       string
+	DisplayName string
+	AvatarURL   string
+	CreatedAt   int64
+	UpdatedAt   int64
+}
+
+type SessionRecord struct {
+	TokenHash string
+	TwitchID  string
+	ExpiresAt int64
+	CreatedAt int64
 }
 
 // Store wraps an embedded SQLite database configured for WAL-mode chunk, chat, and bookmark storage.
@@ -687,4 +723,86 @@ func (s *Store) DeleteClaimMember(ctx context.Context, claimID int64, userKey st
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+func (s *Store) UpsertUser(ctx context.Context, u UserRecord) (UserRecord, error) {
+	now := time.Now().Unix()
+	if u.CreatedAt == 0 {
+		u.CreatedAt = now
+	}
+	if u.UpdatedAt == 0 {
+		u.UpdatedAt = now
+	}
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO users (twitch_id, login, display_name, avatar_url, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(twitch_id) DO UPDATE SET
+			login        = excluded.login,
+			display_name = excluded.display_name,
+			avatar_url   = excluded.avatar_url,
+			updated_at   = excluded.updated_at`,
+		u.TwitchID, u.Login, u.DisplayName, u.AvatarURL, u.CreatedAt, u.UpdatedAt,
+	)
+	if err != nil {
+		return UserRecord{}, err
+	}
+	return u, nil
+}
+
+func (s *Store) CreateSession(ctx context.Context, sess SessionRecord) error {
+	now := time.Now().Unix()
+	if sess.CreatedAt == 0 {
+		sess.CreatedAt = now
+	}
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO sessions (token_hash, twitch_id, expires_at, created_at) VALUES (?, ?, ?, ?)`,
+		sess.TokenHash, sess.TwitchID, sess.ExpiresAt, sess.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) GetSessionUser(ctx context.Context, tokenHash string, now int64) (UserRecord, bool, error) {
+	if tokenHash == "" {
+		return UserRecord{}, false, nil
+	}
+	if now == 0 {
+		now = time.Now().Unix()
+	}
+	var u UserRecord
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT u.twitch_id, u.login, u.display_name, u.avatar_url, u.created_at, u.updated_at
+		 FROM sessions s
+		 INNER JOIN users u ON u.twitch_id = s.twitch_id
+		 WHERE s.token_hash = ? AND s.expires_at > ?`,
+		tokenHash, now,
+	).Scan(&u.TwitchID, &u.Login, &u.DisplayName, &u.AvatarURL, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserRecord{}, false, nil
+	}
+	if err != nil {
+		return UserRecord{}, false, err
+	}
+	return u, true, nil
+}
+
+func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
+	if tokenHash == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+func (s *Store) PruneExpiredSessions(ctx context.Context, now int64) (int64, error) {
+	if now == 0 {
+		now = time.Now().Unix()
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

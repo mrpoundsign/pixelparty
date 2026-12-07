@@ -32,6 +32,7 @@ var (
 	ErrInvalidMember   = errors.New("cannot assign claim owner as a collaborator")
 	ErrMemberNotFound  = errors.New("claim member not found")
 	ErrTooManyMembers  = errors.New("claim member limit reached")
+	ErrProtectedArea   = errors.New("cannot claim inside the starter area")
 )
 
 type Member struct {
@@ -70,7 +71,7 @@ func (c *Claim) RoleFor(userKey string) string {
 }
 
 func (c *Claim) CanDraw(userKey string) bool {
-	if c == nil {
+	if c == nil || userKey == "" {
 		return false
 	}
 	if c.PublicEdit {
@@ -89,7 +90,7 @@ func (c *Claim) clone() *Claim {
 	return &cp
 }
 
-// NormalizeUser strips control characters, enforces the 24-rune display limit,
+// NormalizeUser strips control characters, enforces the 25-rune display limit,
 // and returns the cleaned display name paired with its lowercase lookup key.
 func NormalizeUser(raw string) (display, key string) {
 	s := strings.TrimSpace(raw)
@@ -101,7 +102,7 @@ func NormalizeUser(raw string) (display, key string) {
 		}
 		b.WriteRune(r)
 		count++
-		if count >= 24 {
+		if count >= 25 {
 			break
 		}
 	}
@@ -114,11 +115,22 @@ func NormalizeUser(raw string) (display, key string) {
 type Manager struct {
 	store *store.Store
 
-	mu      sync.RWMutex
-	nextID  int64
-	byID    map[int64]*Claim
-	byOwner map[string]*Claim
-	byChunk map[coord.ChunkKey][]*Claim
+	mu               sync.RWMutex
+	nextID           int64
+	hasNoClaimBounds bool
+	noClaimBounds    coord.Bounds
+	byID             map[int64]*Claim
+	byOwner          map[string]*Claim
+	byChunk          map[coord.ChunkKey][]*Claim
+}
+
+// SetNoClaimBounds configures a protected rectangle (such as the starter area)
+// where no claims may be created or placed.
+func (m *Manager) SetNoClaimBounds(b coord.Bounds) {
+	m.mu.Lock()
+	m.hasNoClaimBounds = true
+	m.noClaimBounds = b
+	m.mu.Unlock()
 }
 
 // New initializes a Manager from SQLite (if non-nil) and indexes all persisted claims into RAM.
@@ -246,6 +258,10 @@ func (m *Manager) create(ctx context.Context, rawOwner string, x0, y0, x1, y1 in
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.hasNoClaimBounds && rectsOverlap(minX, minY, maxX, maxY, m.noClaimBounds.MinX, m.noClaimBounds.MinY, m.noClaimBounds.MaxX, m.noClaimBounds.MaxY) {
+		return nil, ErrProtectedArea
+	}
 
 	old, hasOld := m.byOwner[ownerKey]
 	if hasOld && !replace {

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" shape-rendering="crispEdges">
+  <rect width="32" height="32" rx="6" fill="#0e1116" shape-rendering="geometricPrecision"/>
+  <!-- Row 0 -->
+  <rect x="4"  y="4"  width="6" height="6" fill="#ef4444"/>
+  <rect x="10" y="4"  width="6" height="6" fill="#f97316"/>
+  <rect x="16" y="4"  width="6" height="6" fill="#f59e0b"/>
+  <rect x="22" y="4"  width="6" height="6" fill="#eab308"/>
+  <!-- Row 1 -->
+  <rect x="4"  y="10" width="6" height="6" fill="#ec4899"/>
+  <rect x="10" y="10" width="6" height="6" fill="#ffffff"/>
+  <rect x="16" y="10" width="6" height="6" fill="#fef08a"/>
+  <rect x="22" y="10" width="6" height="6" fill="#10b981"/>
+  <!-- Row 2 -->
+  <rect x="4"  y="16" width="6" height="6" fill="#a855f7"/>
+  <rect x="10" y="16" width="6" height="6" fill="#c4b5fd"/>
+  <rect x="16" y="16" width="6" height="6" fill="#38bdf8"/>
+  <rect x="22" y="16" width="6" height="6" fill="#06b6d4"/>
+  <!-- Row 3 -->
+  <rect x="4"  y="22" width="6" height="6" fill="#8b5cf6"/>
+  <rect x="10" y="22" width="6" height="6" fill="#6366f1"/>
+  <rect x="16" y="22" width="6" height="6" fill="#3b82f6"/>
+  <rect x="22" y="22" width="6" height="6" fill="#2563eb"/>
+</svg>

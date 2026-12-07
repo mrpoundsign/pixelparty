@@ -106,3 +106,60 @@ func TestParseHashTarget(t *testing.T) {
 		t.Fatalf("#CATS got tag=%q ok=%v", tag, ok)
 	}
 }
+
+func TestStarterBoundsAndClampViewport(t *testing.T) {
+	if _, ok := StarterBounds(0); ok {
+		t.Fatalf("StarterBounds(0) should be disabled")
+	}
+	if _, ok := StarterBounds(-100); ok {
+		t.Fatalf("StarterBounds(-100) should be disabled")
+	}
+
+	b, ok := StarterBounds(1024)
+	if !ok {
+		t.Fatalf("StarterBounds(1024) should be enabled")
+	}
+	if b.MinX != -512 || b.MinY != -512 || b.MaxX != 511 || b.MaxY != 511 {
+		t.Fatalf("unexpected StarterBounds(1024): %+v", b)
+	}
+	if b.Width() != 1024 || b.Height() != 1024 {
+		t.Fatalf("unexpected starter dims: %dx%d", b.Width(), b.Height())
+	}
+	if !b.Contains(-512, -512) || !b.Contains(0, 0) || !b.Contains(511, 511) {
+		t.Fatalf("expected corners and origin inside starter bounds")
+	}
+	if b.Contains(-513, 0) || b.Contains(512, 0) || b.Contains(0, -513) || b.Contains(0, 512) {
+		t.Fatalf("expected out-of-bounds points outside starter bounds")
+	}
+
+	// Out-of-bounds camera clamped to starter edges.
+	cx, cy, vw, vh := b.ClampViewport(-9000, 9000, 800, 600)
+	if cx != -512 || cy != 511-600+1 || vw != 800 || vh != 600 {
+		t.Fatalf("unexpected clamped viewport: (%d,%d) %dx%d", cx, cy, vw, vh)
+	}
+
+	// Small starter box clamps viewport width/height as well.
+	small, ok := StarterBounds(128)
+	if !ok || small.MinX != -64 || small.MaxX != 63 {
+		t.Fatalf("unexpected small starter bounds: %+v", small)
+	}
+	cx, cy, vw, vh = small.ClampViewport(0, 0, 800, 600)
+	if cx != -64 || cy != -64 || vw != 128 || vh != 128 {
+		t.Fatalf("unexpected small clamped viewport: (%d,%d) %dx%d", cx, cy, vw, vh)
+	}
+
+	// Tag-centered starter bounds for #welcome.
+	wb, wcx, wcy, wtag, wok := StarterBoundsForTag("welcome", 1024)
+	if !wok || wtag != "welcome" || wcx != 2886038437958220213 || wcy != -3683138212370973039 {
+		t.Fatalf("unexpected StarterBoundsForTag(welcome): ok=%v tag=%q center=(%d,%d)", wok, wtag, wcx, wcy)
+	}
+	if wb.Width() != 1024 || wb.Height() != 1024 || wb.MinX != wcx-512 || wb.MaxX != wcx+511 || wb.MinY != wcy-512 || wb.MaxY != wcy+511 {
+		t.Fatalf("unexpected welcome bounds: %+v", wb)
+	}
+
+	// Empty tag falls back to (0, 0).
+	eb, ecx, ecy, etag, eok := StarterBoundsForTag("", 1024)
+	if !eok || etag != "" || ecx != 0 || ecy != 0 || eb.MinX != -512 || eb.MaxX != 511 {
+		t.Fatalf("unexpected StarterBoundsForTag(''): ok=%v tag=%q center=(%d,%d) bounds=%+v", eok, etag, ecx, ecy, eb)
+	}
+}

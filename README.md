@@ -11,7 +11,7 @@ A real-time, massive **signed 64-bit** (`int64` × `int64`) shared pixel canvas 
 - **Drawing Tools**: Pencil, Eraser (sizes `1`, `2`, `4`, `6`), Line, Square/Rectangle, Circle/Ellipse (outline or filled, with `Shift` constraint snapping), Eyedropper (`I` or `Alt+Click`), Pan (`H`, `Space+Drag`, middle/right-drag, arrow keys), and Export marquee select (`X`).
 - **Deterministic Hashtag Bookmarks**: URL hashes like `/#cats` or `/#pixelparty` hash via SHA-256 into deterministic 64-bit `(x, y)` coordinates, or jump directly with `/#@x,y`.
 - **Regional Chat**: Chat messages scope to `2048×2048` regional cells and route across the surrounding `3×3` neighborhood so nearby artists across region seams stay connected.
-- **Zero-Auth Prototyping Identity**: Typed artist display name saved in `localStorage`.
+- **Zero-Auth Prototyping Identity or Twitch OAuth 2.0**: Defaults to typed artist display names saved in `localStorage` for zero-config local use, or enables **Twitch OAuth 2.0 (PKCE)** via `-twitch-client-id` / `TWITCH_CLIENT_ID` with an optional unclaimable guest **Starter Area** (`-starter-size`, default `1024×1024` centered on `#welcome`), read-only guest viewing anywhere in the 64-bit world, and server-verified claim ownership.
 - **Built-In HTTP & WebSocket Rate Limiting**: Per-IP HTTP tiers (export, write, read, static) with `Retry-After` `429` responses, an in-flight PNG export concurrency cap, WebSocket upgrade & per-IP/global connection caps, and per-client + per-IP pixel-volume, chat, viewport, and handshake token buckets.
 
 ## Wire Protocol (Why Custom Binary over Msgpack)
@@ -63,3 +63,10 @@ Flags:
 - `-trust-proxy=false` — Trust `X-Real-IP` / `X-Forwarded-For` headers from a reverse proxy for client IP rate limiting
 - `-max-conns 2000` — Maximum total concurrent WebSocket connections (`0` = unlimited)
 - `-max-conns-per-ip 20` — Maximum concurrent WebSocket connections per client IP (`0` = unlimited)
+- `-twitch-client-id ""` (`TWITCH_CLIENT_ID`) — Twitch OAuth 2.0 Client ID (enables Twitch login when set)
+- `-twitch-client-secret ""` (`TWITCH_CLIENT_SECRET`) — Twitch OAuth 2.0 Client Secret (optional for public PKCE clients)
+- `-base-url ""` (`PIXELPARTY_BASE_URL`) — Public base URL (e.g. `https://pixelparty.mrpoundsign.com`; defaults to `http://localhost:<port>` when Twitch auth is enabled)
+- `-twitch-redirect-uri ""` (`TWITCH_REDIRECT_URI`) — Explicit Twitch OAuth redirect URI (defaults to `<base-url>/auth/twitch/callback`; root-path URIs like `http://localhost` or `https://pixelparty.mrpoundsign.com` are also supported)
+- `-starter-size 1024` (`PIXELPARTY_STARTER_SIZE`) — Guest starter area size when Twitch auth is active (`0` = unrestricted); the starter area cannot be claimed
+- `-starter-tag welcome` (`PIXELPARTY_STARTER_TAG`) — Hashtag bookmark to center the starter area on (empty = origin `(0, 0)`)
+- `-allow-guest-draw=true` (`PIXELPARTY_ALLOW_GUEST_DRAW`) — Allow unauthenticated guests to draw and chat inside the starter area when Twitch auth is active (guests can view any linked coordinates read-only)

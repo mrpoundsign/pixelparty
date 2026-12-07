@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/mrpoundsign/pixelparty/internal/auth"
 	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/protocol"
@@ -28,6 +29,7 @@ const (
 	sendQueueSize       = 128
 	maxReadBytes        = 64 * 1024
 	writeTimeout        = 10 * time.Second
+	pingInterval        = 45 * time.Second
 	viewportEditMargin  = int64(256)
 	chatHistoryLimit    = 50
 	maxSentChunkTracked = 512
@@ -51,8 +53,10 @@ type Client struct {
 	resyncChunks map[coord.ChunkKey]struct{}
 
 	// Protected by hub.mu
-	readOnly    bool
-	username    string
+	readOnly      bool
+	authenticated bool
+	twitchID      string
+	username      string
 	hasViewport bool
 	camX        int64
 	camY        int64
@@ -116,12 +120,39 @@ func WithRateLimits(cfg ratelimit.Config) Option {
 	}
 }
 
+// WithAuth enables Twitch OAuth session verification for WebSocket connections.
+func WithAuth(am *auth.Manager) Option {
+	return func(h *Hub) {
+		h.auth = am
+	}
+}
+
+// WithStarterBounds restricts unauthenticated clients to b when auth is active.
+func WithStarterBounds(b coord.Bounds) Option {
+	return func(h *Hub) {
+		h.hasStarterBounds = true
+		h.starterBounds = b
+	}
+}
+
+// WithAllowGuestDraw controls whether unauthenticated guests can draw and chat when auth is active.
+func WithAllowGuestDraw(allow bool) Option {
+	return func(h *Hub) {
+		h.allowGuestDraw = allow
+	}
+}
+
 // Hub coordinates WebSocket clients, spatial chunk subscriptions, regional chat, and presence.
 type Hub struct {
 	world  *world.World
 	store  *store.Store
+	auth   *auth.Manager
 	claims atomic.Pointer[claims.Manager]
 	nextID atomic.Uint32
+
+	hasStarterBounds bool
+	starterBounds    coord.Bounds
+	allowGuestDraw   bool
 
 	rlCfg            ratelimit.Config
 	wsUpgradeLimiter *ratelimit.KeyedLimiter
@@ -137,12 +168,13 @@ type Hub struct {
 
 func New(w *world.World, st *store.Store, opts ...Option) *Hub {
 	h := &Hub{
-		world:      w,
-		store:      st,
-		rlCfg:      ratelimit.DefaultConfig(),
-		clients:    make(map[*Client]struct{}),
-		chunkSubs:  make(map[coord.ChunkKey]map[*Client]struct{}),
-		regionSubs: make(map[coord.RegionKey]map[*Client]struct{}),
+		world:          w,
+		store:          st,
+		allowGuestDraw: true,
+		rlCfg:          ratelimit.DefaultConfig(),
+		clients:        make(map[*Client]struct{}),
+		chunkSubs:      make(map[coord.ChunkKey]map[*Client]struct{}),
+		regionSubs:     make(map[coord.RegionKey]map[*Client]struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -160,6 +192,24 @@ func New(w *world.World, st *store.Store, opts ...Option) *Hub {
 
 func (h *Hub) SetClaims(cm *claims.Manager) {
 	h.claims.Store(cm)
+}
+
+func (h *Hub) authEnabled() bool {
+	return h != nil && h.auth != nil && h.auth.Enabled()
+}
+
+func (c *Client) starterBounds() (coord.Bounds, bool) {
+	if c.readOnly || !c.hub.authEnabled() || c.authenticated || !c.hub.hasStarterBounds {
+		return coord.Bounds{}, false
+	}
+	return c.hub.starterBounds, true
+}
+
+func (c *Client) canGuestWrite() bool {
+	if c.readOnly || !c.hub.authEnabled() || c.authenticated {
+		return true
+	}
+	return c.hub.allowGuestDraw
 }
 
 func (h *Hub) BroadcastClaimsChanged() {
@@ -255,14 +305,35 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	readOnly := r.URL.Query().Get("mode") == "overlay"
+	var (
+		authed   bool
+		twitchID string
+	)
 	id := h.nextID.Add(1)
+	username := defaultUsername(id)
+	if h.authEnabled() {
+		if !readOnly {
+			if user, ok := h.auth.AuthenticateRequest(r); ok {
+				authed = true
+				twitchID = user.ID
+				username = sanitizeUsername(user.Handle(), id)
+			} else {
+				username = guestUsername(id)
+			}
+		} else {
+			username = guestUsername(id)
+		}
+	}
+
 	client := &Client{
 		hub:               h,
 		conn:              conn,
 		id:                id,
 		ip:                ip,
 		readOnly:          readOnly,
-		username:          defaultUsername(id),
+		authenticated:     authed,
+		twitchID:          twitchID,
+		username:          username,
 		send:              make(chan []byte, sendQueueSize),
 		resyncNotify:      make(chan struct{}, 1),
 		resyncLater:       make(chan struct{}, 1),
@@ -304,6 +375,10 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 func defaultUsername(id uint32) string {
 	return "Artist-" + formatUint32(id)
+}
+
+func guestUsername(id uint32) string {
+	return "Guest-" + formatUint32(id)
 }
 
 func formatUint32(n uint32) string {
@@ -375,6 +450,9 @@ func (h *Hub) unregister(c *Client) {
 }
 
 func (c *Client) writeLoop(ctx context.Context) {
+	pingTicker := time.NewTicker(pingInterval)
+	defer pingTicker.Stop()
+
 	var (
 		deferredTimer *time.Timer
 		deferredC     <-chan time.Time
@@ -391,6 +469,15 @@ func (c *Client) writeLoop(ctx context.Context) {
 			return
 		case <-ctx.Done():
 			return
+		case <-pingTicker.C:
+			pctx, cancel := context.WithTimeout(ctx, writeTimeout)
+			err := c.conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				c.closeDone()
+				_ = c.conn.CloseNow()
+				return
+			}
 		case frame := <-c.send:
 			wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 			err := c.conn.Write(wctx, websocket.MessageBinary, frame)
@@ -643,7 +730,7 @@ func sanitizeUsername(raw string, id uint32) string {
 		}
 		b.WriteRune(r)
 		count++
-		if count >= 24 {
+		if count >= 25 {
 			break
 		}
 	}
@@ -686,11 +773,19 @@ func (c *Client) handleHello(data []byte) {
 		c.sendError("invalid hello frame")
 		return
 	}
-	clean := sanitizeUsername(rawName, c.id)
 
-	c.hub.mu.Lock()
-	c.username = clean
-	c.hub.mu.Unlock()
+	var clean string
+	if c.hub.authEnabled() {
+		// When OAuth is active, identity is server-assigned (Twitch handle or Guest-N).
+		c.hub.mu.RLock()
+		clean = c.username
+		c.hub.mu.RUnlock()
+	} else {
+		clean = sanitizeUsername(rawName, c.id)
+		c.hub.mu.Lock()
+		c.username = clean
+		c.hub.mu.Unlock()
+	}
 
 	if frame, err := protocol.EncodeWelcome(protocol.WelcomeMsg{
 		ClientID:   c.id,
@@ -1071,7 +1166,12 @@ func (c *Client) enforceClaims(username string, ops []world.PixelOp) bool {
 	if cm == nil {
 		return true
 	}
-	if owner, blocked := cm.CheckBlocked(username, ops); blocked {
+	checkUser := username
+	if c.hub.authEnabled() && !c.authenticated {
+		// Guests are never permitted to draw inside any claim, including publicEdit claims.
+		checkUser = ""
+	}
+	if owner, blocked := cm.CheckBlocked(checkUser, ops); blocked {
 		c.sendError("Area is protected by " + owner + "'s claim")
 		c.resyncPixelOps(ops)
 		return false
@@ -1080,6 +1180,11 @@ func (c *Client) enforceClaims(username string, ops []world.PixelOp) bool {
 }
 
 func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
+	if !c.canGuestWrite() {
+		c.sendRateLimitError("Sign in with Twitch to draw")
+		c.resyncViewportDeferred()
+		return
+	}
 	if !c.hub.rlCfg.Disabled {
 		if ok, _ := c.drawFrameBucket.Allow(1); !ok {
 			c.sendRateLimitError("drawing rate limit exceeded")
@@ -1109,6 +1214,16 @@ func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
 			return
 		}
 		ops[i] = world.PixelOp{X: px, Y: py, R: p.R, G: p.G, B: p.B}
+	}
+
+	if sb, restricted := c.starterBounds(); restricted {
+		for _, op := range ops {
+			if !sb.Contains(op.X, op.Y) {
+				c.sendRateLimitError("Sign in with Twitch to draw outside the starter area")
+				c.resyncPixelOps(ops)
+				return
+			}
+		}
 	}
 
 	if !c.allowDrawPixels(len(ops)) {
@@ -1147,6 +1262,11 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 		c.sendError("invalid shape frame")
 		return
 	}
+	if !c.canGuestWrite() {
+		c.sendRateLimitError("Sign in with Twitch to draw")
+		c.resyncRectDeferred(msg.X0, msg.Y0, msg.X1, msg.Y1, msg.Size)
+		return
+	}
 
 	ok, camX, camY, vw, vh, _, username := c.viewportCopy()
 	if !ok {
@@ -1157,6 +1277,13 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 		!pointNearViewport(msg.X1, msg.Y1, camX, camY, vw, vh) {
 		c.sendError("shape outside active viewport")
 		return
+	}
+	if sb, restricted := c.starterBounds(); restricted {
+		if !sb.Contains(msg.X0, msg.Y0) || !sb.Contains(msg.X1, msg.Y1) {
+			c.sendRateLimitError("Sign in with Twitch to draw outside the starter area")
+			c.resyncRectDeferred(msg.X0, msg.Y0, msg.X1, msg.Y1, msg.Size)
+			return
+		}
 	}
 
 	if msg.Size < 1 {
@@ -1182,6 +1309,15 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 	for i, pt := range pts {
 		ops[i] = world.PixelOp{X: pt.X, Y: pt.Y, R: msg.R, G: msg.G, B: msg.B}
 	}
+	if sb, restricted := c.starterBounds(); restricted {
+		for _, op := range ops {
+			if !sb.Contains(op.X, op.Y) {
+				c.sendRateLimitError("Sign in with Twitch to draw outside the starter area")
+				c.resyncPixelOps(ops)
+				return
+			}
+		}
+	}
 
 	if !c.enforceClaims(username, ops) {
 		return
@@ -1201,6 +1337,11 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 }
 
 func (c *Client) handleStroke(ctx context.Context, data []byte) {
+	if !c.canGuestWrite() {
+		c.sendRateLimitError("Sign in with Twitch to draw")
+		c.resyncViewportDeferred()
+		return
+	}
 	if !c.hub.rlCfg.Disabled {
 		if ok, _ := c.drawFrameBucket.Allow(1); !ok {
 			c.sendRateLimitError("drawing rate limit exceeded")
@@ -1237,6 +1378,15 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 		}
 		pts[i] = raster.Point{X: px, Y: py}
 	}
+	if sb, restricted := c.starterBounds(); restricted {
+		for _, pt := range pts {
+			if !sb.Contains(pt.X, pt.Y) {
+				c.sendRateLimitError("Sign in with Twitch to draw outside the starter area")
+				c.resyncPointsDeferred(pts, msg.Size)
+				return
+			}
+		}
+	}
 
 	if est, ok := estimateStrokePixels(pts, msg.Size); ok {
 		if !c.allowDrawPixels(est) {
@@ -1254,6 +1404,15 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 	ops := make([]world.PixelOp, len(rasterPts))
 	for i, pt := range rasterPts {
 		ops[i] = world.PixelOp{X: pt.X, Y: pt.Y, R: msg.R, G: msg.G, B: msg.B}
+	}
+	if sb, restricted := c.starterBounds(); restricted {
+		for _, op := range ops {
+			if !sb.Contains(op.X, op.Y) {
+				c.sendRateLimitError("Sign in with Twitch to draw outside the starter area")
+				c.resyncPixelOps(ops)
+				return
+			}
+		}
 	}
 
 	if !c.enforceClaims(username, ops) {
@@ -1274,6 +1433,10 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 }
 
 func (c *Client) handleChatSend(ctx context.Context, data []byte) {
+	if !c.canGuestWrite() {
+		c.sendRateLimitError("Sign in with Twitch to chat")
+		return
+	}
 	if !c.hub.rlCfg.Disabled {
 		if ok, _ := c.chatBucket.Allow(1); !ok {
 			c.sendRateLimitError("chat rate limit exceeded")
@@ -1306,6 +1469,10 @@ func (c *Client) handleChatSend(ctx context.Context, data []byte) {
 
 	centerX := camX + int64(vw)/2
 	centerY := camY + int64(vh)/2
+	if sb, restricted := c.starterBounds(); restricted && !sb.Contains(centerX, centerY) {
+		c.sendRateLimitError("Sign in with Twitch to chat outside the starter area")
+		return
+	}
 	now := time.Now().Unix()
 
 	var msgID int64

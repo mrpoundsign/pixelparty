@@ -79,6 +79,7 @@ export function claimRoleForUser(claim: Claim, username: string): ClaimRole {
 }
 
 export function canUserDrawInClaim(claim: Claim, username: string): boolean {
+  if (normalizeUserKey(username) === '') return false;
   if (claim.publicEdit) return true;
   const role = claimRoleForUser(claim, username);
   return role === 'owner' || role === 'admin' || role === 'editor';

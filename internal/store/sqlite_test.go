@@ -109,3 +109,86 @@ func TestSQLiteStoreChunkChatBookmark(t *testing.T) {
 		t.Fatalf("Checkpoint(TRUNCATE) failed: %v", err)
 	}
 }
+
+func TestSQLiteStoreUsersAndSessions(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	u1, err := st.UpsertUser(ctx, UserRecord{
+		TwitchID:    "12345",
+		Login:       "streamer",
+		DisplayName: "Streamer",
+		AvatarURL:   "https://static-cdn.jtvnw.net/avatar1.png",
+		CreatedAt:   100,
+		UpdatedAt:   100,
+	})
+	if err != nil || u1.TwitchID != "12345" {
+		t.Fatalf("UpsertUser failed: %+v err=%v", u1, err)
+	}
+
+	// Update existing user profile.
+	if _, err := st.UpsertUser(ctx, UserRecord{
+		TwitchID:    "12345",
+		Login:       "streamer_new",
+		DisplayName: "Streamer_New",
+		AvatarURL:   "https://static-cdn.jtvnw.net/avatar2.png",
+		UpdatedAt:   200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CreateSession(ctx, SessionRecord{
+		TokenHash: "hash-active",
+		TwitchID:  "12345",
+		ExpiresAt: 500,
+		CreatedAt: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSession(ctx, SessionRecord{
+		TokenHash: "hash-expired",
+		TwitchID:  "12345",
+		ExpiresAt: 250,
+		CreatedAt: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Active lookup succeeds and returns updated user fields.
+	got, ok, err := st.GetSessionUser(ctx, "hash-active", 300)
+	if err != nil || !ok {
+		t.Fatalf("GetSessionUser(active) got ok=%v err=%v", ok, err)
+	}
+	if got.Login != "streamer_new" || got.DisplayName != "Streamer_New" {
+		t.Fatalf("unexpected user from session: %+v", got)
+	}
+
+	// Expired or unknown session lookup returns false.
+	if _, ok, err := st.GetSessionUser(ctx, "hash-expired", 300); err != nil || ok {
+		t.Fatalf("expected expired session to be rejected, ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := st.GetSessionUser(ctx, "missing", 300); err != nil || ok {
+		t.Fatalf("expected missing session to be rejected, ok=%v err=%v", ok, err)
+	}
+
+	// Prune removes expired session while keeping active one.
+	pruned, err := st.PruneExpiredSessions(ctx, 300)
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneExpiredSessions got pruned=%d err=%v", pruned, err)
+	}
+	if _, ok, err := st.GetSessionUser(ctx, "hash-active", 300); err != nil || !ok {
+		t.Fatalf("active session should remain after prune: ok=%v err=%v", ok, err)
+	}
+
+	// DeleteSession revokes active session.
+	if err := st.DeleteSession(ctx, "hash-active"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.GetSessionUser(ctx, "hash-active", 300); err != nil || ok {
+		t.Fatalf("deleted session should be rejected: ok=%v err=%v", ok, err)
+	}
+}

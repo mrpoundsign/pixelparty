@@ -1,7 +1,7 @@
 # Ticket 001: Twitch OAuth 2.0 Login & Unauthenticated Starter Area
 
 - **ID**: `001`
-- **Status**: Open
+- **Status**: Implemented (deployment pending)
 - **Type**: Feature
 - **Priority**: Medium
 - **Created**: 2026-12-03
@@ -88,12 +88,12 @@ Implement standard Twitch OAuth 2.0 Authorization Code flow (with PKCE + CSRF `s
 
 ## Acceptance Criteria & Test Plan
 
-- [ ] When Twitch OAuth flags/env vars are unset, the server runs in classic zero-auth mode (`authEnabled: false`) with zero breaking changes to existing workflows or tests.
-- [ ] Twitch OAuth 2.0 login (`/auth/twitch/login`, `/auth/twitch/callback`), `/auth/logout`, and `/api/me` work end-to-end when enabled, verified with mocked Twitch token/Helix endpoints in tests.
-- [ ] CSRF `state` mismatch and invalid/expired sessions are rejected cleanly (`401`/`400`); session cookies use `HttpOnly` and `SameSite=Lax`.
-- [ ] Rate limiting is applied to `/auth/twitch/*` endpoints.
-- [ ] Claims mutations reject unauthenticated callers (`401`) and never trust spoofable `X-PixelParty-User` headers when auth is enabled.
-- [ ] Starter area enforcement is independently toggleable (`-starter-size=0` disables it; default `1024` covers `[-512, 511]`); when enabled with auth active, unauthenticated WebSocket clients cannot subscribe to viewports or apply pixels/shapes/strokes outside the starter area (verified by `internal/hub` integration tests).
-- [ ] Authenticated WebSocket clients can pan and draw across the full 64-bit world.
-- [ ] Read-only `/overlay` WebSocket connections (`?mode=overlay`) continue to work at arbitrary coordinates without authentication.
-- [ ] Frontend UI hides Twitch/starter UI when `authEnabled: false`, shows Twitch login/logout state when enabled, and displays starter boundary + sign-in prompts only when `starterBounds` is active and signed out.
+- [x] When Twitch OAuth flags/env vars are unset, the server runs in classic zero-auth mode (`authEnabled: false`) with zero breaking changes to existing workflows or tests.
+- [x] Twitch OAuth 2.0 login (`/auth/twitch/login`, `/auth/twitch/callback`), `/auth/logout`, and `/api/me` work end-to-end when enabled, verified with mocked Twitch token/Helix endpoints in tests.
+- [x] CSRF `state` mismatch and invalid/expired sessions are rejected cleanly (`401`/`400`); session cookies use `HttpOnly` and `SameSite=Lax`.
+- [x] Rate limiting is applied to `/auth/twitch/*` endpoints.
+- [x] Claims mutations reject unauthenticated callers (`401`) and never trust spoofable `X-PixelParty-User` headers when auth is enabled.
+- [x] Starter area enforcement is independently toggleable (`-starter-size=0` disables it; default `1024` covers `[-512, 511]`); when enabled with auth active, unauthenticated WebSocket clients cannot subscribe to viewports or apply pixels/shapes/strokes outside the starter area (verified by `internal/hub` integration tests).
+- [x] Authenticated WebSocket clients can pan and draw across the full 64-bit world.
+- [x] Read-only `/overlay` WebSocket connections (`?mode=overlay`) continue to work at arbitrary coordinates without authentication.
+- [x] Frontend UI hides Twitch/starter UI when `authEnabled: false`, shows Twitch login/logout state when enabled, and displays starter boundary + sign-in prompts only when `starterBounds` is active and signed out.

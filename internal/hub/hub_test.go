@@ -3,6 +3,8 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"image/color"
 	"image/png"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/mrpoundsign/pixelparty/internal/auth"
 	"github.com/mrpoundsign/pixelparty/internal/claims"
 	"github.com/mrpoundsign/pixelparty/internal/coord"
 	"github.com/mrpoundsign/pixelparty/internal/protocol"
@@ -729,5 +732,365 @@ func TestRateLimitChatViewportAndHello(t *testing.T) {
 	helloErr, err := protocol.DecodeError(waitForOp(t, c, protocol.OpError, 2*time.Second))
 	if err != nil || !strings.Contains(helloErr, "username") {
 		t.Fatalf("expected hello rate limit error, got (%q, %v)", helloErr, err)
+	}
+}
+
+func TestAuthAndStarterArea(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "hub-auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Unix(1_700_000_000, 0)
+	am := auth.New(st, auth.Config{
+		ClientID: "cid",
+		BaseURL:  "http://localhost:8080",
+		Now:      func() time.Time { return now },
+	})
+
+	// Seed an authenticated Twitch user + session.
+	if _, err := st.UpsertUser(ctx, store.UserRecord{
+		TwitchID:    "42",
+		Login:       "twitchartist",
+		DisplayName: "TwitchArtist",
+		AvatarURL:   "https://static-cdn.jtvnw.net/a.png",
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawTok := "secret-session-token"
+	sum := sha256.Sum256([]byte(rawTok))
+	if err := st.CreateSession(ctx, store.SessionRecord{
+		TokenHash: hex.EncodeToString(sum[:]),
+		TwitchID:  "42",
+		ExpiresAt: now.Add(time.Hour).Unix(),
+		CreatedAt: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sb, ok := coord.StarterBounds(1024)
+	if !ok {
+		t.Fatal("StarterBounds(1024) failed")
+	}
+
+	w := world.New(st, 64, time.Hour)
+	defer func() { _ = w.Close(context.Background()) }()
+	h := New(w, st, WithAuth(am), WithStarterBounds(sb), WithAllowGuestDraw(true), WithRateLimits(ratelimit.DisabledConfig()))
+	defer h.Shutdown()
+
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleWS))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// 1. Unauthenticated guest gets Guest-N, ignores OpHello override, clamps viewport, blocks outside-starter edits.
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	guestConn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestConn.CloseNow()
+
+	_, wFrame := readFrameTimeout(t, guestConn, 2*time.Second)
+	wm, err := protocol.DecodeWelcome(wFrame)
+	if err != nil || !strings.HasPrefix(wm.Username, "Guest-") {
+		t.Fatalf("expected Guest-N welcome, got %+v err=%v", wm, err)
+	}
+	guestName := wm.Username
+
+	helloFrame, _ := protocol.EncodeHello("SpoofedOwner")
+	sendFrame(t, guestConn, helloFrame)
+	_, wFrame2 := readFrameTimeout(t, guestConn, 2*time.Second)
+	wm2, err := protocol.DecodeWelcome(wFrame2)
+	if err != nil || wm2.Username != guestName {
+		t.Fatalf("expected OpHello to preserve %q, got %+v err=%v", guestName, wm2, err)
+	}
+
+	// Guest can open a viewport far outside starter bounds (view-only, no clamping or OpError).
+	sendFrame(t, guestConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 5000, CamY: 5000, ViewW: 400, ViewH: 300}))
+	waitForOp(t, guestConn, protocol.OpChatHistory, 2*time.Second)
+
+	okVP, camX, camY := func() (bool, int64, int64) {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		for cl := range h.clients {
+			if cl.id == wm.ClientID {
+				return cl.hasViewport, cl.camX, cl.camY
+			}
+		}
+		return false, 0, 0
+	}()
+	if !okVP || camX != 5000 || camY != 5000 {
+		t.Fatalf("expected guest viewport freely at (5000, 5000), got ok=%v (%d, %d)", okVP, camX, camY)
+	}
+
+	// Chat outside starter area is rejected for guest.
+	outChat, _ := protocol.EncodeChatSend("hello from afar")
+	sendFrame(t, guestConn, outChat)
+	outChatErr, err := protocol.DecodeError(waitForOp(t, guestConn, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(outChatErr, "starter area") {
+		t.Fatalf("expected starter area chat OpError, got (%q, %v)", outChatErr, err)
+	}
+
+	// Move guest viewport into starter area, then verify outside-edge writes are still blocked.
+	sendFrame(t, guestConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 112, CamY: 212, ViewW: 400, ViewH: 300}))
+	waitForOp(t, guestConn, protocol.OpChatHistory, 2*time.Second)
+
+	// Pixel batch outside starter area (even within viewportEditMargin of 256px) is rejected.
+	badPB, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  512,
+		BaseY:  0,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 255, G: 0, B: 0}},
+	})
+	sendFrame(t, guestConn, badPB)
+	pbErr, err := protocol.DecodeError(waitForOp(t, guestConn, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(pbErr, "starter area") {
+		t.Fatalf("expected starter area pixel OpError, got (%q, %v)", pbErr, err)
+	}
+
+	// Shape outside starter area is rejected.
+	badShape, _ := protocol.EncodeShape(protocol.ShapeMsg{
+		Tool: uint8(raster.ToolLine),
+		X0:   500, Y0: 0, X1: 520, Y1: 0,
+		R: 0, G: 255, B: 0, Size: 1,
+	})
+	sendFrame(t, guestConn, badShape)
+	shErr, err := protocol.DecodeError(waitForOp(t, guestConn, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(shErr, "starter area") {
+		t.Fatalf("expected starter area shape OpError, got (%q, %v)", shErr, err)
+	}
+
+	// Stroke outside starter area is rejected.
+	badStroke, _ := protocol.EncodeStroke(protocol.StrokeMsg{
+		Size: 1, R: 0, G: 0, B: 255, BaseX: 500, BaseY: 10,
+		Points: []protocol.StrokeDelta{{DX: 0, DY: 0}, {DX: 20, DY: 0}},
+	})
+	sendFrame(t, guestConn, badStroke)
+	stErr, err := protocol.DecodeError(waitForOp(t, guestConn, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(stErr, "starter area") {
+		t.Fatalf("expected starter area stroke OpError, got (%q, %v)", stErr, err)
+	}
+
+	// Pixel inside starter area succeeds when allowGuestDraw=true.
+	goodPB, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  511,
+		BaseY:  511,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 12, G: 34, B: 56}},
+	})
+	sendFrame(t, guestConn, goodPB)
+
+	// 2. Authenticated user via session cookie gets Twitch handle, ignores OpHello, can pan & draw outside starter area.
+	headers := http.Header{}
+	headers.Set("Cookie", am.SessionCookieName()+"="+rawTok)
+	authConn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: headers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authConn.CloseNow()
+
+	_, awFrame := readFrameTimeout(t, authConn, 2*time.Second)
+	awm, err := protocol.DecodeWelcome(awFrame)
+	if err != nil || awm.Username != "TwitchArtist" {
+		t.Fatalf("expected TwitchArtist welcome, got %+v err=%v", awm, err)
+	}
+	sendFrame(t, authConn, helloFrame)
+	_, awFrame2 := readFrameTimeout(t, authConn, 2*time.Second)
+	awm2, err := protocol.DecodeWelcome(awFrame2)
+	if err != nil || awm2.Username != "TwitchArtist" {
+		t.Fatalf("expected OpHello ignored for auth user, got %+v err=%v", awm2, err)
+	}
+
+	// Auth user draws far outside starter area at (10000, 10000).
+	sendFrame(t, authConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 10000, CamY: 10000, ViewW: 200, ViewH: 200}))
+	waitForOp(t, authConn, protocol.OpChatHistory, 2*time.Second)
+
+	farPB, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  10005,
+		BaseY:  10005,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 200, G: 100, B: 50}},
+	})
+	sendFrame(t, authConn, farPB)
+
+	// 3. Read-only overlay client remains exempt from starter bounds at (10000, 10000).
+	ovConn, _, err := websocket.Dial(dialCtx, wsURL+"?mode=overlay", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ovConn.CloseNow()
+	readFrameTimeout(t, ovConn, 2*time.Second) // OpWelcome
+	sendFrame(t, ovConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 10000, CamY: 10000, ViewW: 200, ViewH: 200}))
+	ovChunk := waitForOp(t, ovConn, protocol.OpChunkSparse, 2*time.Second)
+	sp, err := protocol.DecodeChunkSparse(ovChunk)
+	if err != nil || sp.CX != coord.ChunkOf(10005) || len(sp.Pixels) != 1 {
+		t.Fatalf("expected overlay to receive far chunk pixel, got (%+v, %v)", sp, err)
+	}
+
+	// Verify (512,0) stayed white and (511,511) has guest color.
+	pngInside, err := w.ExportPNG(ctx, 511, 511, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgIn, err := png.Decode(bytes.NewReader(pngInside))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px := color.RGBAModel.Convert(imgIn.At(0, 0)).(color.RGBA); px != (color.RGBA{12, 34, 56, 255}) {
+		t.Fatalf("guest inside pixel (511,511) = %+v, want (12,34,56)", px)
+	}
+	if px := color.RGBAModel.Convert(imgIn.At(1, 0)).(color.RGBA); px != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("guest outside pixel (512,511) mutated: %+v", px)
+	}
+
+	// 4. Read-only guest mode (allowGuestDraw=false) rejects guest pixel and chat inside starter area.
+	hNoGuest := New(w, st, WithAuth(am), WithStarterBounds(sb), WithAllowGuestDraw(false), WithRateLimits(ratelimit.DisabledConfig()))
+	defer hNoGuest.Shutdown()
+	srv2 := httptest.NewServer(http.HandlerFunc(hNoGuest.HandleWS))
+	defer srv2.Close()
+
+	guestRO, _, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(srv2.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestRO.CloseNow()
+	readFrameTimeout(t, guestRO, 2*time.Second) // OpWelcome
+	sendFrame(t, guestRO, protocol.EncodeViewport(protocol.ViewportMsg{CamX: -100, CamY: -100, ViewW: 200, ViewH: 200}))
+	waitForOp(t, guestRO, protocol.OpChatHistory, 2*time.Second)
+
+	roPB, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  0,
+		BaseY:  0,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 1, G: 2, B: 3}},
+	})
+	sendFrame(t, guestRO, roPB)
+	roErr, err := protocol.DecodeError(waitForOp(t, guestRO, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(roErr, "Sign in with Twitch to draw") {
+		t.Fatalf("expected view-only draw error, got (%q, %v)", roErr, err)
+	}
+
+	roChat, _ := protocol.EncodeChatSend("hello")
+	sendFrame(t, guestRO, roChat)
+	chatErr2, err := protocol.DecodeError(waitForOp(t, guestRO, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(chatErr2, "Sign in with Twitch to chat") {
+		t.Fatalf("expected view-only chat error, got (%q, %v)", chatErr2, err)
+	}
+}
+
+func TestPublicEditBlocksUnauthenticatedGuest(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "hub-public-edit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Unix(1_700_000_000, 0)
+	am := auth.New(st, auth.Config{
+		ClientID: "cid",
+		BaseURL:  "http://localhost:8080",
+		Now:      func() time.Time { return now },
+	})
+	if _, err := st.UpsertUser(ctx, store.UserRecord{
+		TwitchID:    "99",
+		Login:       "twitchviewer",
+		DisplayName: "TwitchViewer",
+		AvatarURL:   "https://static-cdn.jtvnw.net/v.png",
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawTok := "viewer-session-token"
+	sum := sha256.Sum256([]byte(rawTok))
+	if err := st.CreateSession(ctx, store.SessionRecord{
+		TokenHash: hex.EncodeToString(sum[:]),
+		TwitchID:  "99",
+		ExpiresAt: now.Add(time.Hour).Unix(),
+		CreatedAt: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cm, err := claims.New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl, err := cm.Create(ctx, "Alice", 0, 0, 100, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cm.SetPublicEdit(ctx, cl.ID, "alice", true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := world.New(st, 64, time.Hour)
+	defer func() { _ = w.Close(context.Background()) }()
+	// Intentionally omit WithStarterBounds to test claim RBAC enforcement directly.
+	h := New(w, st, WithAuth(am), WithAllowGuestDraw(true), WithRateLimits(ratelimit.DisabledConfig()))
+	h.SetClaims(cm)
+	defer h.Shutdown()
+
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleWS))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// Unauthenticated guest is blocked from drawing inside Alice's publicEdit claim.
+	guestConn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestConn.CloseNow()
+	readFrameTimeout(t, guestConn, 2*time.Second) // OpWelcome
+	sendFrame(t, guestConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
+	waitForOp(t, guestConn, protocol.OpChatHistory, 2*time.Second)
+
+	pb, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  10,
+		BaseY:  10,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 255, G: 0, B: 0}},
+	})
+	sendFrame(t, guestConn, pb)
+	errMsg, err := protocol.DecodeError(waitForOp(t, guestConn, protocol.OpError, 2*time.Second))
+	if err != nil || !strings.Contains(errMsg, "Alice's claim") {
+		t.Fatalf("expected Alice's claim OpError for guest, got (%q, %v)", errMsg, err)
+	}
+
+	// Authenticated Twitch user can draw inside Alice's publicEdit claim.
+	headers := http.Header{}
+	headers.Set("Cookie", am.SessionCookieName()+"="+rawTok)
+	authConn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: headers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authConn.CloseNow()
+	readFrameTimeout(t, authConn, 2*time.Second) // OpWelcome
+	sendFrame(t, authConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
+	waitForOp(t, authConn, protocol.OpChatHistory, 2*time.Second)
+
+	authPB, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  10,
+		BaseY:  10,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 12, G: 34, B: 56}},
+	})
+	sendFrame(t, authConn, authPB)
+	waitForOp(t, guestConn, protocol.OpPixelBatchBroadcast, 2*time.Second)
+
+	pngOut, err := w.ExportPNG(ctx, 10, 10, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngOut))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); px != (color.RGBA{12, 34, 56, 255}) {
+		t.Fatalf("pixel (10,10) = %+v, want (12,34,56)", px)
 	}
 }

@@ -174,7 +174,8 @@ test('publicEdit allows any user to draw while preserving ownership metadata', (
   assert.equal(openClaim.publicEdit, true);
   assert.equal(claimRoleForUser(openClaim, 'Dave'), 'viewer');
   assert.equal(canUserDrawInClaim(openClaim, 'Dave'), true);
-  assert.equal(canUserDrawInClaim(openClaim, ''), true);
+  assert.equal(canUserDrawInClaim(openClaim, ''), false);
   assert.equal(findBlockingClaimForPoint([openClaim], 20n, 20n, 'Dave'), null);
+  assert.equal(findBlockingClaimForPoint([openClaim], 20n, 20n, '')?.owner, 'Alice');
   assert.equal(findBlockingClaimForRect([openClaim], 0n, 0n, 30n, 30n, 'Dave'), null);
 });
