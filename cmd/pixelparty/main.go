@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -145,7 +144,7 @@ func main() {
 	h := hub.New(w, st, hubOpts...)
 	h.SetClaims(cm)
 
-	var staticFS fs.FS = web.StaticFS()
+	staticFS := web.StaticFS()
 	if *webDir != "" {
 		staticFS = os.DirFS(*webDir)
 	}
@@ -194,12 +193,12 @@ func main() {
 
 func printBanner(listenAddr, dbPath string, authMgr *auth.Manager, sb coord.Bounds, starterTag string, hasStarter, allowGuestDraw bool) {
 	display := listenAddr
-	if strings.HasPrefix(display, "[::]:") {
-		display = "localhost:" + strings.TrimPrefix(display, "[::]:")
-	} else if strings.HasPrefix(display, "0.0.0.0:") {
-		display = "localhost:" + strings.TrimPrefix(display, "0.0.0.0:")
-	} else if strings.HasPrefix(display, "127.0.0.1:") {
-		display = "localhost:" + strings.TrimPrefix(display, "127.0.0.1:")
+	if after, ok := strings.CutPrefix(display, "[::]:"); ok {
+		display = "localhost:" + after
+	} else if after, ok := strings.CutPrefix(display, "0.0.0.0:"); ok {
+		display = "localhost:" + after
+	} else if after, ok := strings.CutPrefix(display, "127.0.0.1:"); ok {
+		display = "localhost:" + after
 	}
 	fmt.Printf("PixelParty listening on http://%s (db: %s)\n", display, dbPath)
 	if authMgr != nil && authMgr.Enabled() {

@@ -219,7 +219,7 @@ func ensureClaimsPublicEditColumn(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	hasCol := false
 	for rows.Next() {
@@ -294,7 +294,7 @@ func (s *Store) GetChunksInRange(ctx context.Context, minCX, minCY, maxCX, maxCY
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []ChunkRecord
 	for rows.Next() {
@@ -433,7 +433,7 @@ func (s *Store) GetRegionalChatHistory(ctx context.Context, rx, ry int64, limit 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var msgs []ChatMessage
 	for rows.Next() {
@@ -494,7 +494,7 @@ func (s *Store) ListBookmarks(ctx context.Context, limit int) ([]Bookmark, error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []Bookmark
 	for rows.Next() {
@@ -541,7 +541,7 @@ func (s *Store) ListAllClaims(ctx context.Context) ([]ClaimRecord, []ClaimMember
 	if err != nil {
 		return nil, nil, err
 	}
-	defer mrows.Close()
+	defer func() { _ = mrows.Close() }()
 
 	var membersOut []ClaimMemberRecord
 	for mrows.Next() {

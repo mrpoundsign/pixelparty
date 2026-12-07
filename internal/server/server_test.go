@@ -398,7 +398,7 @@ func TestHTTPRateLimiting(t *testing.T) {
 	}
 
 	// /api/export: Burst 2, 3rd returns 429 with Retry-After + JSON error.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if r := doReq(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", "198.51.100.10:1111", ""); r.Code != http.StatusOK {
 			t.Fatalf("export #%d status = %d", i+1, r.Code)
 		}
@@ -421,14 +421,14 @@ func TestHTTPRateLimiting(t *testing.T) {
 	}
 
 	// /api/health remains unlimited.
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if rH := doReq(http.MethodGet, "/api/health", "198.51.100.10:1111", ""); rH.Code != http.StatusOK {
 			t.Fatalf("/api/health #%d status = %d, want 200", i+1, rH.Code)
 		}
 	}
 
 	// /api/bookmark?tag=x&visit=1 uses HTTPWrite (Burst 2), while /api/bookmark?tag=x uses HTTPRead (Burst 3).
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if r := doReq(http.MethodGet, "/api/bookmark?tag=cats&visit=1", "198.51.100.12:3333", ""); r.Code != http.StatusOK {
 			t.Fatalf("bookmark visit #%d status = %d", i+1, r.Code)
 		}
@@ -436,7 +436,7 @@ func TestHTTPRateLimiting(t *testing.T) {
 	if r := doReq(http.MethodGet, "/api/bookmark?tag=cats&visit=1", "198.51.100.12:3333", ""); r.Code != http.StatusTooManyRequests {
 		t.Fatalf("bookmark visit #3 status = %d, want 429", r.Code)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if r := doReq(http.MethodGet, "/api/bookmark?tag=cats", "198.51.100.12:3333", ""); r.Code != http.StatusOK {
 			t.Fatalf("bookmark read #%d status = %d, want 200", i+1, r.Code)
 		}
@@ -449,7 +449,7 @@ func TestHTTPRateLimiting(t *testing.T) {
 	cfgProxy := cfg
 	cfgProxy.TrustProxy = true
 	proxyHandler, _ := setupTestServerWithOpts(t, WithRateLimits(cfgProxy))
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		req := httptest.NewRequest(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", nil)
 		req.RemoteAddr = "10.0.0.1:9999"
 		req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.50")
@@ -478,7 +478,7 @@ func TestHTTPRateLimiting(t *testing.T) {
 
 	// DisabledConfig bypasses all HTTP limits.
 	disabledHandler, _ := setupTestServerWithOpts(t, WithRateLimits(ratelimit.DisabledConfig()))
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		req := httptest.NewRequest(http.MethodGet, "/api/export?x=0&y=0&w=4&h=4", nil)
 		req.RemoteAddr = "198.51.100.10:1111"
 		rec := httptest.NewRecorder()
@@ -523,7 +523,7 @@ func TestAuthEnabledHTTPAndClaimsProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	cm, err := claims.New(ctx, st)
 	if err != nil {
@@ -719,7 +719,7 @@ func TestAuthEnabledHTTPAndClaimsProtection(t *testing.T) {
 	}
 
 	// 6. Rate limiting applies to /auth/twitch/login (burst 5 on same IP).
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		r := httptest.NewRequest(http.MethodGet, "/auth/twitch/login", nil)
 		r.RemoteAddr = "198.51.100.99:5555"
 		rr := httptest.NewRecorder()

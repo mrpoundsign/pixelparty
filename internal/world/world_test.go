@@ -171,8 +171,8 @@ func TestSparseStoragePalettedPNGAndBlankPruning(t *testing.T) {
 
 	// 3. Dense chunk (> 1024 pixels, 2 colors) promotes to dense RAM and encodes as paletted PNG.
 	var ops []PixelOp
-	for y := int64(0); y < 40; y++ {
-		for x := int64(0); x < 40; x++ {
+	for y := range int64(40) {
+		for x := range int64(40) {
 			ops = append(ops, PixelOp{X: 256 + x, Y: y, R: 12, G: 34, B: 56})
 		}
 	}
@@ -208,7 +208,7 @@ func TestLegacyRGBAPNGBackwardCompatibilityAndConcurrentStress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	// Seed a legacy 32-bit RGBA PNG directly into SQLite before opening World.
 	legacy := image.NewRGBA(image.Rect(0, 0, coord.ChunkSize, coord.ChunkSize))
@@ -228,7 +228,7 @@ func TestLegacyRGBAPNGBackwardCompatibilityAndConcurrentStress(t *testing.T) {
 	}
 
 	w := New(st, 64, time.Hour)
-	defer w.Close(context.Background())
+	defer func() { _ = w.Close(context.Background()) }()
 
 	// Verify World reads legacy PNG seamlessly in ExportPNG and GetExistingChunksInRect.
 	exp, err := w.ExportPNG(ctx, coord.ChunkOrigin(-3)+40, coord.ChunkOrigin(4)+95, 8, 8)
@@ -245,11 +245,11 @@ func TestLegacyRGBAPNGBackwardCompatibilityAndConcurrentStress(t *testing.T) {
 
 	// Concurrent ApplyPixels + FlushDirty + GetExistingChunksInRect stress (verified with -race).
 	var wg sync.WaitGroup
-	for g := 0; g < 6; g++ {
+	for g := range 6 {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			for step := 0; step < 30; step++ {
+			for step := range 30 {
 				x := int64(worker*20 + step%15)
 				y := int64(step)
 				if _, err := w.ApplyPixels(ctx, []PixelOp{{X: x, Y: y, R: uint8(worker * 30), G: uint8(step), B: 99}}); err != nil {

@@ -16,10 +16,13 @@ const (
 	ToolRectFilled   Tool = 3
 	ToolCircle       Tool = 4
 	ToolCircleFilled Tool = 5
-
-	MaxBrushSize    uint8 = 8
-	MaxStrokePoints       = 512
 )
+
+const (
+	MaxBrushSize uint8 = 8
+)
+
+const MaxStrokePoints = 512
 
 // RGB represents an opaque 24-bit sRGB pixel color.
 type RGB struct {
@@ -203,10 +206,7 @@ func rasterizeLine(ox, oy int64, dx, dy int) []Point {
 		sy = -1
 	}
 
-	steps := ax
-	if ay > steps {
-		steps = ay
-	}
+	steps := max(ay, ax)
 	pts := make([]Point, 0, steps+1)
 
 	x, y := 0, 0

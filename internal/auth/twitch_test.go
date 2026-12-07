@@ -84,7 +84,7 @@ func TestTwitchOAuthFlowAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	now := time.Unix(1_700_000_000, 0)
 	baseURL := "https://pixelparty.mrpoundsign.com"

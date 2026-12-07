@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,18 +142,12 @@ func (b *Bucket) AllowAt(now time.Time, cost float64) (bool, time.Duration) {
 		b.last = now
 	}
 	if cost > b.max {
-		retry := time.Duration(math.Ceil((cost / b.rate) * float64(time.Second)))
-		if retry < time.Millisecond {
-			retry = time.Millisecond
-		}
+		retry := max(time.Duration(math.Ceil((cost/b.rate)*float64(time.Second))), time.Millisecond)
 		return false, retry
 	}
 	if b.tokens < cost {
 		deficit := cost - b.tokens
-		retry := time.Duration(math.Ceil((deficit / b.rate) * float64(time.Second)))
-		if retry < time.Millisecond {
-			retry = time.Millisecond
-		}
+		retry := max(time.Duration(math.Ceil((deficit/b.rate)*float64(time.Second))), time.Millisecond)
 		return false, retry
 	}
 	b.tokens -= cost
@@ -196,10 +191,7 @@ func NewKeyedLimiter(limit Limit, idleTTL time.Duration, maxEntries int, nowFn f
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	sweepInterval := min(idleTTL/2, time.Minute)
-	if sweepInterval < time.Second {
-		sweepInterval = time.Second
-	}
+	sweepInterval := max(min(idleTTL/2, time.Minute), time.Second)
 	return &KeyedLimiter{
 		limit:         limit,
 		idleTTL:       idleTTL,
@@ -390,8 +382,8 @@ func ClientIP(r *http.Request, trustProxy bool) string {
 		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				if ip, ok := parseNormalizedIP(parts[i]); ok {
+			for _, part := range slices.Backward(parts) {
+				if ip, ok := parseNormalizedIP(part); ok {
 					return ip
 				}
 			}
@@ -412,9 +404,6 @@ func ClientIP(r *http.Request, trustProxy bool) string {
 
 // RetryAfterSeconds formats d as an HTTP Retry-After integer seconds value (>= 1).
 func RetryAfterSeconds(d time.Duration) string {
-	secs := int(math.Ceil(d.Seconds()))
-	if secs < 1 {
-		secs = 1
-	}
+	secs := max(int(math.Ceil(d.Seconds())), 1)
 	return strconv.Itoa(secs)
 }

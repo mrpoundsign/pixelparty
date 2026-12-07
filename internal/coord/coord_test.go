@@ -101,7 +101,7 @@ func TestParseHashTarget(t *testing.T) {
 	if _, _, _, ok := ParseHashTarget("#@123"); ok {
 		t.Fatalf("malformed @ coord should fail")
 	}
-	x, y, tag, ok = ParseHashTarget("#CATS")
+	_, _, tag, ok = ParseHashTarget("#CATS")
 	if !ok || tag != "cats" {
 		t.Fatalf("#CATS got tag=%q ok=%v", tag, ok)
 	}

@@ -57,16 +57,16 @@ type Client struct {
 	authenticated bool
 	twitchID      string
 	username      string
-	hasViewport bool
-	camX        int64
-	camY        int64
-	viewW       uint16
-	viewH       uint16
-	minCX       int64
-	maxCX       int64
-	minCY       int64
-	maxCY       int64
-	region      coord.RegionKey
+	hasViewport   bool
+	camX          int64
+	camY          int64
+	viewW         uint16
+	viewH         uint16
+	minCX         int64
+	maxCX         int64
+	minCY         int64
+	maxCY         int64
+	region        coord.RegionKey
 
 	// Only accessed by the single readLoop goroutine of this client
 	sentChunks        map[coord.ChunkKey]uint64
@@ -288,12 +288,12 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(maxReadBytes)
 
 	var (
-		drawFrameLimit  ratelimit.Limit
-		drawPixelLimit  ratelimit.Limit
-		chatLimit       ratelimit.Limit
-		viewportLimit   ratelimit.Limit
-		helloLimit      ratelimit.Limit
-		errNoticeLimit  ratelimit.Limit
+		drawFrameLimit ratelimit.Limit
+		drawPixelLimit ratelimit.Limit
+		chatLimit      ratelimit.Limit
+		viewportLimit  ratelimit.Limit
+		helloLimit     ratelimit.Limit
+		errNoticeLimit ratelimit.Limit
 	)
 	if !h.rlCfg.Disabled {
 		drawFrameLimit = h.rlCfg.ClientDrawFrames
@@ -833,14 +833,8 @@ func (c *Client) handleViewport(ctx context.Context, data []byte) {
 		vh = maxH
 	}
 
-	camX := coord.ClampWorld(msg.CamX)
-	if camX > coord.MaxWorld-int64(vw)+1 {
-		camX = coord.MaxWorld - int64(vw) + 1
-	}
-	camY := coord.ClampWorld(msg.CamY)
-	if camY > coord.MaxWorld-int64(vh)+1 {
-		camY = coord.MaxWorld - int64(vh) + 1
-	}
+	camX := min(coord.ClampWorld(msg.CamX), coord.MaxWorld-int64(vw)+1)
+	camY := min(coord.ClampWorld(msg.CamY), coord.MaxWorld-int64(vh)+1)
 
 	minCX := coord.ChunkOf(camX)
 	maxCX := coord.ChunkOf(camX + int64(vw) - 1)
@@ -1018,18 +1012,12 @@ func pointNearViewport(x, y, camX, camY int64, vw, vh uint16) bool {
 	if camX < coord.MinWorld+viewportEditMargin {
 		minX = coord.MinWorld
 	}
-	maxX := camX + int64(vw) - 1 + viewportEditMargin
-	if maxX > coord.MaxWorld {
-		maxX = coord.MaxWorld
-	}
+	maxX := min(camX+int64(vw)-1+viewportEditMargin, coord.MaxWorld)
 	minY := camY - viewportEditMargin
 	if camY < coord.MinWorld+viewportEditMargin {
 		minY = coord.MinWorld
 	}
-	maxY := camY + int64(vh) - 1 + viewportEditMargin
-	if maxY > coord.MaxWorld {
-		maxY = coord.MaxWorld
-	}
+	maxY := min(camY+int64(vh)-1+viewportEditMargin, coord.MaxWorld)
 	return x >= minX && x <= maxX && y >= minY && y <= maxY
 }
 
@@ -1115,10 +1103,7 @@ func (c *Client) resyncPixelOpsDeferred(ops []world.PixelOp) {
 func (c *Client) resyncRectDeferred(x0, y0, x1, y1 int64, brushSize uint8) {
 	minX, maxX := min(x0, x1), max(x0, x1)
 	minY, maxY := min(y0, y1), max(y0, y1)
-	pad := int64(brushSize)
-	if pad > int64(raster.MaxBrushSize) {
-		pad = int64(raster.MaxBrushSize)
-	}
+	pad := min(int64(brushSize), int64(raster.MaxBrushSize))
 	minX = coord.ClampWorld(minX - pad)
 	maxX = coord.ClampWorld(maxX + pad)
 	minY = coord.ClampWorld(minY - pad)

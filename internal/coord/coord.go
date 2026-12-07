@@ -258,8 +258,8 @@ func ParseHashTarget(raw string) (x, y int64, tag string, ok bool) {
 	if s == "" {
 		return 0, 0, "", true
 	}
-	if strings.HasPrefix(s, "@") {
-		parts := strings.Split(strings.TrimPrefix(s, "@"), ",")
+	if after, ok0 := strings.CutPrefix(s, "@"); ok0 {
+		parts := strings.Split(after, ",")
 		if len(parts) != 2 {
 			return 0, 0, "", false
 		}

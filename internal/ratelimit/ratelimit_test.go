@@ -125,7 +125,7 @@ func TestKeyedLimiterIsolationTTLEvictionAndConcurrency(t *testing.T) {
 	// Concurrent access under -race
 	concLim := NewKeyedLimiter(Limit{Burst: 50, Rate: 50}, time.Minute, 100, nil)
 	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
+	for g := range 8 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -133,7 +133,7 @@ func TestKeyedLimiterIsolationTTLEvictionAndConcurrency(t *testing.T) {
 			if id%2 == 0 {
 				key = "10.0.0.2"
 			}
-			for i := 0; i < 25; i++ {
+			for range 25 {
 				concLim.Allow(key)
 			}
 		}(g)

@@ -1,0 +1,39 @@
+version: 2
+
+project_name: pixelparty
+
+builds:
+  - id: pixelparty
+    main: ./cmd/pixelparty
+    binary: pixelparty
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s
+      - -w
+
+archives:
+  - ids:
+      - pixelparty
+    name_template: "pixelparty-v{{ .Version }}-{{ .Os }}-{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - README.md
+      - LICENSE
+      - CHANGELOG.md
+
+checksum:
+  name_template: "checksums.txt"
+
+release:
+  disable: true

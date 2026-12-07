@@ -297,7 +297,7 @@ func DecodePixelBatch(frame []byte) (PixelBatchMsg, error) {
 	}
 	pixels := make([]PixelDelta, count)
 	off := 19
-	for i := 0; i < count; i++ {
+	for i := range count {
 		pixels[i] = PixelDelta{
 			DX: int16(binary.BigEndian.Uint16(frame[off : off+2])),
 			DY: int16(binary.BigEndian.Uint16(frame[off+2 : off+4])),
@@ -434,7 +434,7 @@ func DecodeStroke(frame []byte) (StrokeMsg, error) {
 	}
 	pts := make([]StrokeDelta, count)
 	off := 23
-	for i := 0; i < count; i++ {
+	for i := range count {
 		pts[i] = StrokeDelta{
 			DX: int16(binary.BigEndian.Uint16(frame[off : off+2])),
 			DY: int16(binary.BigEndian.Uint16(frame[off+2 : off+4])),
@@ -611,7 +611,7 @@ func DecodeChunkSparse(frame []byte) (ChunkSparseMsg, error) {
 	}
 	pixels := make([]SparsePixel, count)
 	off := 27
-	for i := 0; i < count; i++ {
+	for i := range count {
 		pixels[i] = SparsePixel{
 			LX: frame[off],
 			LY: frame[off+1],
@@ -716,7 +716,7 @@ func DecodeChatHistory(frame []byte) (ChatHistoryMsg, error) {
 	entries := make([]ChatEntry, count)
 	rest := frame[19:]
 	var err error
-	for i := 0; i < count; i++ {
+	for i := range count {
 		entries[i], rest, err = readChatEntry(rest)
 		if err != nil {
 			return ChatHistoryMsg{}, err

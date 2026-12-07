@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Determine Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - name: Compute Release Metadata
+        id: meta
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+            RAW_VER="${TAG_NAME#v}"
+            IS_TAG="true"
+          else
+            RAW_VER="0.1.0-snapshot"
+            TAG_NAME="v${RAW_VER}"
+            IS_TAG="false"
+          fi
+          IS_PRERELEASE="false"
+          if [[ "${RAW_VER}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "version=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Quality Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - name: Build & Test Frontend
+        run: |
+          npm run build
+          npm test
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Run go fix -diff
+        run: |
+          DIFF="$(go fix -diff ./...)"
+          if [ -n "$DIFF" ]; then
+            echo "$DIFF"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint (v2)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+
+      - name: Run Go Race Tests
+        run: go test -race -count=1 ./...
+
+      - name: Check GoReleaser Config
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: '~> v2'
+          args: check
+
+  release:
+    name: Build, Attest & Publish Release
+    needs: [meta, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Build Frontend Bundle
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Run GoReleaser (Tag Release)
+        if: needs.meta.outputs.is_tag == 'true'
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: '~> v2'
+          args: release --clean --skip=validate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run GoReleaser (Snapshot Dry Run)
+        if: needs.meta.outputs.is_tag != 'true'
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: '~> v2'
+          args: release --snapshot --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stage Release Archives & Consolidate Checksums
+        run: |
+          rm -rf release-dist
+          mkdir -p release-dist
+          shopt -s nullglob
+          for f in dist/*.tar.gz dist/*.zip; do
+            cp -f "$f" release-dist/
+          done
+          cd release-dist
+          rm -f checksums.txt SHA256SUMS.txt
+          TMP_SUMS="$(mktemp)"
+          for f in *; do
+            [ -f "$f" ] || continue
+            sha256sum "$f" >> "$TMP_SUMS"
+          done
+          sort -u -k2 -o checksums.txt "$TMP_SUMS"
+          rm -f "$TMP_SUMS"
+          cp -f checksums.txt SHA256SUMS.txt
+          echo "=== Final Consolidated release-dist/checksums.txt ==="
+          cat checksums.txt
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist/
+
+      - name: Attest Build Provenance (SLSA OIDC)
+        if: needs.meta.outputs.is_tag == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-checksums: release-dist/checksums.txt
+
+      - name: Publish GitHub Release
+        if: needs.meta.outputs.is_tag == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            FLAGS=(--verify-tag --generate-notes)
+            if [ "${{ needs.meta.outputs.prerelease }}" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "${FLAGS[@]}"
+          fi
+          ASSETS=()
+          for f in release-dist/*; do
+            [ -f "$f" ] && ASSETS+=("$f")
+          done
+          gh release upload "$TAG" "${ASSETS[@]}" --clobber

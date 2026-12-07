@@ -15,7 +15,7 @@ func TestSQLiteStoreChunkChatBookmark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	mode, err := st.JournalMode(ctx)
 	if err != nil {
@@ -116,7 +116,7 @@ func TestSQLiteStoreUsersAndSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	u1, err := st.UpsertUser(ctx, UserRecord{
 		TwitchID:    "12345",

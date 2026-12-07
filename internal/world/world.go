@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -102,9 +103,7 @@ func (e *chunkEntry) snapshotCopy() *chunkPixelCopy {
 	}
 	if e.sparse != nil {
 		cp.sparse = make(map[uint16][3]uint8, len(e.sparse))
-		for k, v := range e.sparse {
-			cp.sparse[k] = v
-		}
+		maps.Copy(cp.sparse, e.sparse)
 	} else if e.rgb != nil {
 		cp.rgb = make([]byte, len(e.rgb))
 		copy(cp.rgb, e.rgb)
@@ -269,8 +268,8 @@ func encodeSnapshotSparsePixels(snap *chunkPixelCopy) []protocol.SparsePixel {
 
 	out := make([]protocol.SparsePixel, 0, snap.nonWhite)
 	off := 0
-	for y := 0; y < coord.ChunkSize; y++ {
-		for x := 0; x < coord.ChunkSize; x++ {
+	for y := range coord.ChunkSize {
+		for x := range coord.ChunkSize {
 			r, g, b := snap.rgb[off], snap.rgb[off+1], snap.rgb[off+2]
 			if r != 255 || g != 255 || b != 255 {
 				out = append(out, protocol.SparsePixel{
@@ -402,7 +401,7 @@ func (w *World) encodeRGBAAdaptivePNG(rgba *image.RGBA) ([]byte, error) {
 	height := bounds.Dy()
 	for y := 0; y < height && !tooMany; y++ {
 		off := y * rgba.Stride
-		for x := 0; x < width; x++ {
+		for range width {
 			k := packRGB(rgba.Pix[off], rgba.Pix[off+1], rgba.Pix[off+2])
 			if _, ok := colorIdx[k]; !ok {
 				if len(palette) >= 256 {
@@ -422,10 +421,10 @@ func (w *World) encodeRGBAAdaptivePNG(rgba *image.RGBA) ([]byte, error) {
 	}
 	if !tooMany {
 		palImg := image.NewPaletted(image.Rect(0, 0, width, height), palette)
-		for y := 0; y < height; y++ {
+		for y := range height {
 			srcOff := y * rgba.Stride
 			dstOff := y * palImg.Stride
-			for x := 0; x < width; x++ {
+			for range width {
 				palImg.Pix[dstOff] = colorIdx[packRGB(rgba.Pix[srcOff], rgba.Pix[srcOff+1], rgba.Pix[srcOff+2])]
 				srcOff += 4
 				dstOff++
@@ -445,7 +444,7 @@ func decodeChunkBlob(data []byte) (sparse map[uint16][3]uint8, rgb []byte, nonWh
 		if count <= SparseRAMThreshold {
 			sp := make(map[uint16][3]uint8, count)
 			off := 6
-			for i := 0; i < count; i++ {
+			for range count {
 				lx, ly := data[off], data[off+1]
 				r, g, b := data[off+2], data[off+3], data[off+4]
 				off += 5
@@ -463,7 +462,7 @@ func decodeChunkBlob(data []byte) (sparse map[uint16][3]uint8, rgb []byte, nonWh
 
 		dense := newWhiteRGB()
 		off := 6
-		for i := 0; i < count; i++ {
+		for range count {
 			lx, ly := int(data[off]), int(data[off+1])
 			r, g, b := data[off+2], data[off+3], data[off+4]
 			off += 5
@@ -498,9 +497,9 @@ func decodeChunkBlob(data []byte) (sparse map[uint16][3]uint8, rgb []byte, nonWh
 
 	sp := make(map[uint16][3]uint8, 128)
 	var dense []byte
-	for y := 0; y < coord.ChunkSize; y++ {
+	for y := range coord.ChunkSize {
 		off := y * rgba.Stride
-		for x := 0; x < coord.ChunkSize; x++ {
+		for x := range coord.ChunkSize {
 			r, g, b, a := rgba.Pix[off], rgba.Pix[off+1], rgba.Pix[off+2], rgba.Pix[off+3]
 			off += 4
 			if a < 255 {
@@ -718,9 +717,7 @@ func entryFromSnapshot(snap *chunkPixelCopy) *chunkEntry {
 	}
 	if snap.sparse != nil {
 		e.sparse = make(map[uint16][3]uint8, len(snap.sparse))
-		for k, v := range snap.sparse {
-			e.sparse[k] = v
-		}
+		maps.Copy(e.sparse, snap.sparse)
 	} else if snap.rgb != nil {
 		e.rgb = make([]byte, len(snap.rgb))
 		copy(e.rgb, snap.rgb)

@@ -741,7 +741,7 @@ func TestAuthAndStarterArea(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	now := time.Unix(1_700_000_000, 0)
 	am := auth.New(st, auth.Config{
@@ -794,7 +794,7 @@ func TestAuthAndStarterArea(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer guestConn.CloseNow()
+	defer func() { _ = guestConn.CloseNow() }()
 
 	_, wFrame := readFrameTimeout(t, guestConn, 2*time.Second)
 	wm, err := protocol.DecodeWelcome(wFrame)
@@ -891,7 +891,7 @@ func TestAuthAndStarterArea(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer authConn.CloseNow()
+	defer func() { _ = authConn.CloseNow() }()
 
 	_, awFrame := readFrameTimeout(t, authConn, 2*time.Second)
 	awm, err := protocol.DecodeWelcome(awFrame)
@@ -921,7 +921,7 @@ func TestAuthAndStarterArea(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ovConn.CloseNow()
+	defer func() { _ = ovConn.CloseNow() }()
 	readFrameTimeout(t, ovConn, 2*time.Second) // OpWelcome
 	sendFrame(t, ovConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 10000, CamY: 10000, ViewW: 200, ViewH: 200}))
 	ovChunk := waitForOp(t, ovConn, protocol.OpChunkSparse, 2*time.Second)
@@ -956,7 +956,7 @@ func TestAuthAndStarterArea(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer guestRO.CloseNow()
+	defer func() { _ = guestRO.CloseNow() }()
 	readFrameTimeout(t, guestRO, 2*time.Second) // OpWelcome
 	sendFrame(t, guestRO, protocol.EncodeViewport(protocol.ViewportMsg{CamX: -100, CamY: -100, ViewW: 200, ViewH: 200}))
 	waitForOp(t, guestRO, protocol.OpChatHistory, 2*time.Second)
@@ -986,7 +986,7 @@ func TestPublicEditBlocksUnauthenticatedGuest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	now := time.Unix(1_700_000_000, 0)
 	am := auth.New(st, auth.Config{
@@ -1046,7 +1046,7 @@ func TestPublicEditBlocksUnauthenticatedGuest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer guestConn.CloseNow()
+	defer func() { _ = guestConn.CloseNow() }()
 	readFrameTimeout(t, guestConn, 2*time.Second) // OpWelcome
 	sendFrame(t, guestConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
 	waitForOp(t, guestConn, protocol.OpChatHistory, 2*time.Second)
@@ -1069,7 +1069,7 @@ func TestPublicEditBlocksUnauthenticatedGuest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer authConn.CloseNow()
+	defer func() { _ = authConn.CloseNow() }()
 	readFrameTimeout(t, authConn, 2*time.Second) // OpWelcome
 	sendFrame(t, authConn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 0, CamY: 0, ViewW: 200, ViewH: 200}))
 	waitForOp(t, authConn, protocol.OpChatHistory, 2*time.Second)
