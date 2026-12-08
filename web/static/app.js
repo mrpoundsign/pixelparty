@@ -1534,6 +1534,7 @@ var inputJumpY = byId("input-jump-y");
 var jumpError = byId("jump-error");
 var exportDialog = byId("export-dialog");
 var exportForm = byId("export-form");
+var btnExpClaim = byId("btn-exp-claim");
 var inputExpX = byId("input-exp-x");
 var inputExpY = byId("input-exp-y");
 var inputExpW = byId("input-exp-w");
@@ -1574,6 +1575,7 @@ var btnClaimCreate = byId("btn-claim-create");
 var myClaimSize = byId("my-claim-size");
 var myClaimBounds = byId("my-claim-bounds");
 var btnClaimJump = byId("btn-claim-jump");
+var btnClaimExport = byId("btn-claim-export");
 var btnClaimOverlay = byId("btn-claim-overlay");
 var btnClaimDelete = byId("btn-claim-delete");
 var claimDeleteConfirmRow = byId("claim-delete-confirm-row");
@@ -3902,6 +3904,15 @@ function populateExportViewport() {
   inputExpH.value = String(Math.min(MAX_EXPORT_H, state.viewH));
   exportError.hidden = true;
 }
+function populateExportFromClaim() {
+  if (!ownedClaim) return false;
+  inputExpX.value = ownedClaim.minX.toString();
+  inputExpY.value = ownedClaim.minY.toString();
+  inputExpW.value = String(Math.min(MAX_EXPORT_W, ownedClaim.width));
+  inputExpH.value = String(Math.min(MAX_EXPORT_H, ownedClaim.height));
+  exportError.hidden = true;
+  return true;
+}
 function openExportWithBounds(x, y, w, h) {
   inputExpX.value = x.toString();
   inputExpY.value = y.toString();
@@ -3926,6 +3937,24 @@ byId("btn-export-open").addEventListener("click", () => {
   }
 });
 byId("btn-exp-viewport").addEventListener("click", populateExportViewport);
+btnExpClaim.addEventListener("click", async () => {
+  if (!ownedClaim) {
+    await fetchMyClaims();
+  }
+  if (!populateExportFromClaim()) {
+    if (authState.authEnabled && !authState.authenticated) {
+      exportError.textContent = "Sign in with Twitch and claim an area to export your claim.";
+      exportError.hidden = false;
+      showToast("Sign in with Twitch to export your claim");
+    } else {
+      exportError.textContent = "You do not have a personal claim yet. Open Claims to claim an area first.";
+      exportError.hidden = false;
+      showToast("No personal claim yet \u2014 claim an area first");
+    }
+    return;
+  }
+  void loadExportPreview();
+});
 byId("btn-exp-720").addEventListener("click", () => {
   const cx = state.camX + BigInt(Math.floor(state.viewW / 2)) - 640n;
   const cy = state.camY + BigInt(Math.floor(state.viewH / 2)) - 360n;
@@ -4006,10 +4035,17 @@ exportForm.addEventListener("submit", (e) => {
   e.preventDefault();
   const params = validateExportInputs();
   if (!params) return;
-  const url = `/api/export?x=${params.x}&y=${params.y}&w=${params.w}&h=${params.h}`;
+  const matchesOwnedClaim = ownedClaim !== null && params.x === ownedClaim.minX && params.y === ownedClaim.minY && params.w === ownedClaim.width && params.h === ownedClaim.height;
+  let url = `/api/export?x=${params.x}&y=${params.y}&w=${params.w}&h=${params.h}`;
+  let downloadName = `pixelparty_${params.x}_${params.y}_${params.w}x${params.h}.png`;
+  if (matchesOwnedClaim && ownedClaim) {
+    const safeOwner = ownedClaim.owner.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "claim";
+    url = `/api/export?claim=${encodeURIComponent(ownedClaim.owner)}`;
+    downloadName = `pixelparty_claim_${safeOwner}.png`;
+  }
   const a = document.createElement("a");
   a.href = url;
-  a.download = `pixelparty_${params.x}_${params.y}_${params.w}x${params.h}.png`;
+  a.download = downloadName;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -4788,6 +4824,16 @@ btnClaimJump.addEventListener("click", () => {
   if (!ownedClaim) return;
   claimsDialog.close();
   jumpToClaim(ownedClaim);
+});
+btnClaimExport.addEventListener("click", () => {
+  if (!ownedClaim) return;
+  claimsDialog.close();
+  openExportWithBounds(
+    ownedClaim.minX,
+    ownedClaim.minY,
+    Math.min(MAX_EXPORT_W, ownedClaim.width),
+    Math.min(MAX_EXPORT_H, ownedClaim.height)
+  );
 });
 btnClaimOverlay.addEventListener("click", () => {
   if (!ownedClaim) return;

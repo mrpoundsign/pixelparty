@@ -286,6 +286,7 @@ const jumpError = byId<HTMLParagraphElement>('jump-error');
 
 const exportDialog = byId<HTMLDialogElement>('export-dialog');
 const exportForm = byId<HTMLFormElement>('export-form');
+const btnExpClaim = byId<HTMLButtonElement>('btn-exp-claim');
 const inputExpX = byId<HTMLInputElement>('input-exp-x');
 const inputExpY = byId<HTMLInputElement>('input-exp-y');
 const inputExpW = byId<HTMLInputElement>('input-exp-w');
@@ -328,6 +329,7 @@ const btnClaimCreate = byId<HTMLButtonElement>('btn-claim-create');
 const myClaimSize = byId<HTMLSpanElement>('my-claim-size');
 const myClaimBounds = byId<HTMLParagraphElement>('my-claim-bounds');
 const btnClaimJump = byId<HTMLButtonElement>('btn-claim-jump');
+const btnClaimExport = byId<HTMLButtonElement>('btn-claim-export');
 const btnClaimOverlay = byId<HTMLButtonElement>('btn-claim-overlay');
 const btnClaimDelete = byId<HTMLButtonElement>('btn-claim-delete');
 const claimDeleteConfirmRow = byId<HTMLDivElement>('claim-delete-confirm-row');
@@ -2942,6 +2944,16 @@ function populateExportViewport(): void {
   exportError.hidden = true;
 }
 
+function populateExportFromClaim(): boolean {
+  if (!ownedClaim) return false;
+  inputExpX.value = ownedClaim.minX.toString();
+  inputExpY.value = ownedClaim.minY.toString();
+  inputExpW.value = String(Math.min(MAX_EXPORT_W, ownedClaim.width));
+  inputExpH.value = String(Math.min(MAX_EXPORT_H, ownedClaim.height));
+  exportError.hidden = true;
+  return true;
+}
+
 function openExportWithBounds(x: bigint, y: bigint, w: number, h: number): void {
   inputExpX.value = x.toString();
   inputExpY.value = y.toString();
@@ -2968,6 +2980,24 @@ byId<HTMLButtonElement>('btn-export-open').addEventListener('click', () => {
 });
 
 byId<HTMLButtonElement>('btn-exp-viewport').addEventListener('click', populateExportViewport);
+btnExpClaim.addEventListener('click', async () => {
+  if (!ownedClaim) {
+    await fetchMyClaims();
+  }
+  if (!populateExportFromClaim()) {
+    if (authState.authEnabled && !authState.authenticated) {
+      exportError.textContent = 'Sign in with Twitch and claim an area to export your claim.';
+      exportError.hidden = false;
+      showToast('Sign in with Twitch to export your claim');
+    } else {
+      exportError.textContent = 'You do not have a personal claim yet. Open Claims to claim an area first.';
+      exportError.hidden = false;
+      showToast('No personal claim yet — claim an area first');
+    }
+    return;
+  }
+  void loadExportPreview();
+});
 byId<HTMLButtonElement>('btn-exp-720').addEventListener('click', () => {
   const cx = state.camX + BigInt(Math.floor(state.viewW / 2)) - 640n;
   const cy = state.camY + BigInt(Math.floor(state.viewH / 2)) - 360n;
@@ -3052,10 +3082,26 @@ exportForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const params = validateExportInputs();
   if (!params) return;
-  const url = `/api/export?x=${params.x}&y=${params.y}&w=${params.w}&h=${params.h}`;
+  const matchesOwnedClaim =
+    ownedClaim !== null &&
+    params.x === ownedClaim.minX &&
+    params.y === ownedClaim.minY &&
+    params.w === ownedClaim.width &&
+    params.h === ownedClaim.height;
+  let url = `/api/export?x=${params.x}&y=${params.y}&w=${params.w}&h=${params.h}`;
+  let downloadName = `pixelparty_${params.x}_${params.y}_${params.w}x${params.h}.png`;
+  if (matchesOwnedClaim && ownedClaim) {
+    const safeOwner =
+      ownedClaim.owner
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'claim';
+    url = `/api/export?claim=${encodeURIComponent(ownedClaim.owner)}`;
+    downloadName = `pixelparty_claim_${safeOwner}.png`;
+  }
   const a = document.createElement('a');
   a.href = url;
-  a.download = `pixelparty_${params.x}_${params.y}_${params.w}x${params.h}.png`;
+  a.download = downloadName;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -3940,6 +3986,17 @@ btnClaimJump.addEventListener('click', () => {
   if (!ownedClaim) return;
   claimsDialog.close();
   jumpToClaim(ownedClaim);
+});
+
+btnClaimExport.addEventListener('click', () => {
+  if (!ownedClaim) return;
+  claimsDialog.close();
+  openExportWithBounds(
+    ownedClaim.minX,
+    ownedClaim.minY,
+    Math.min(MAX_EXPORT_W, ownedClaim.width),
+    Math.min(MAX_EXPORT_H, ownedClaim.height)
+  );
 });
 
 btnClaimOverlay.addEventListener('click', () => {

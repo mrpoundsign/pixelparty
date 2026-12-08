@@ -360,19 +360,97 @@ func (s *Server) handleChunk(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(snap.PNG)
 }
 
+func sanitizeFilenamePart(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastUnderscore := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+			lastUnderscore = false
+			continue
+		}
+		if !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "claim"
+	}
+	return out
+}
+
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	x, errX := strconv.ParseInt(q.Get("x"), 10, 64)
-	y, errY := strconv.ParseInt(q.Get("y"), 10, 64)
-	width, errW := strconv.Atoi(q.Get("w"))
-	height, errH := strconv.Atoi(q.Get("h"))
-	if errX != nil || errY != nil || errW != nil || errH != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid export query parameters")
-		return
-	}
-	if width < 1 || width > coord.MaxExportW || height < 1 || height > coord.MaxExportH {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("export dimensions must be 1x1 to %dx%d", coord.MaxExportW, coord.MaxExportH))
-		return
+	var (
+		x        int64
+		y        int64
+		width    int
+		height   int
+		filename string
+	)
+	if q.Has("claim") {
+		if s.claims == nil {
+			writeJSONError(w, http.StatusNotFound, "claims unavailable")
+			return
+		}
+		claimParam := strings.TrimSpace(q.Get("claim"))
+		var targetUser string
+		if claimParam == "" || strings.EqualFold(claimParam, "mine") {
+			if s.authEnabled() {
+				user, ok := s.resolveCaller(r)
+				if !ok {
+					writeJSONError(w, http.StatusUnauthorized, "authentication required")
+					return
+				}
+				targetUser = user
+			} else {
+				targetUser = callerUsername(r)
+				if _, key := claims.NormalizeUser(targetUser); key == "" {
+					writeJSONError(w, http.StatusBadRequest, "username required for personal claim export")
+					return
+				}
+			}
+		} else {
+			targetUser = claimParam
+		}
+		owned, _ := s.claims.ForUser(targetUser)
+		if owned == nil {
+			writeJSONError(w, http.StatusNotFound, "claim not found")
+			return
+		}
+		if owned.MaxX < owned.MinX || owned.MaxY < owned.MinY {
+			writeJSONError(w, http.StatusBadRequest, "invalid claim bounds")
+			return
+		}
+		w64 := uint64(owned.MaxX-owned.MinX) + 1
+		h64 := uint64(owned.MaxY-owned.MinY) + 1
+		if w64 < 1 || w64 > coord.MaxExportW || h64 < 1 || h64 > coord.MaxExportH {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("export dimensions must be 1x1 to %dx%d", coord.MaxExportW, coord.MaxExportH))
+			return
+		}
+		x = owned.MinX
+		y = owned.MinY
+		width = int(w64)
+		height = int(h64)
+		filename = fmt.Sprintf("pixelparty_claim_%s.png", sanitizeFilenamePart(owned.OwnerKey))
+	} else {
+		var errX, errY, errW, errH error
+		x, errX = strconv.ParseInt(q.Get("x"), 10, 64)
+		y, errY = strconv.ParseInt(q.Get("y"), 10, 64)
+		width, errW = strconv.Atoi(q.Get("w"))
+		height, errH = strconv.Atoi(q.Get("h"))
+		if errX != nil || errY != nil || errW != nil || errH != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid export query parameters")
+			return
+		}
+		if width < 1 || width > coord.MaxExportW || height < 1 || height > coord.MaxExportH {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("export dimensions must be 1x1 to %dx%d", coord.MaxExportW, coord.MaxExportH))
+			return
+		}
+		filename = fmt.Sprintf("pixelparty_%d_%d_%dx%d.png", x, y, width, height)
 	}
 
 	if s.exportSem != nil {
@@ -400,7 +478,6 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if q.Get("inline") == "1" {
 		disp = "inline"
 	}
-	filename := fmt.Sprintf("pixelparty_%d_%d_%dx%d.png", x, y, width, height)
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disp, filename))

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **30-Minute `#welcome` Starter Area Auto-Refresh**: Clears the starter area after 30 minutes of inactivity (`-starter-refresh-idle` / `PIXELPARTY_STARTER_REFRESH_IDLE`, default `30m`), paints a centered pixel-art `"WELCOME TO PIXELPARTY!"` banner with the PixelParty logo, and broadcasts the refreshed chunks live to connected viewers.
+- **Personal Claim PNG Export**: Added a `My Claim` preset in the Export PNG modal, an `Export PNG` button on your owned claim card in the Claims modal, and `/api/export?claim=<owner|mine>` endpoint support producing `pixelparty_claim_<owner>.png`.
 
 ## v0.1.0 — 2026-12-07
 

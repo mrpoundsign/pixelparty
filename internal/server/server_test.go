@@ -817,3 +817,111 @@ func TestIndexHTMLAssetVersioning(t *testing.T) {
 		t.Fatalf("GET / (v2) body missing %q: %s", wantCSS2, rec2.Body.String())
 	}
 }
+
+func TestExportByClaim(t *testing.T) {
+	handler, w := setupTestServer(t)
+
+	// Create Alice's claim (10, 20) -> (25, 39) (16x20).
+	createReq := httptest.NewRequest(http.MethodPost, "/api/claims", strings.NewReader(`{"minX":"10","minY":"20","maxX":"25","maxY":"39"}`))
+	createReq.Header.Set("X-PixelParty-User", "Alice")
+	createRec := httptest.NewRecorder()
+	handler.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/claims status = %d: %s", createRec.Code, createRec.Body.String())
+	}
+
+	// Paint inside claim at (12, 22) and immediately outside claim at (9, 20).
+	if _, err := w.ApplyPixels(t.Context(), []world.PixelOp{
+		{X: 12, Y: 22, R: 255, G: 0, B: 0},
+		{X: 9, Y: 20, R: 0, G: 0, B: 255},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Export by explicit owner name returns strictly claim bounds & sanitized filename.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/export?claim=Alice", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/export?claim=Alice status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "image/png" {
+		t.Fatalf("Content-Type = %q, want image/png", got)
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="pixelparty_claim_alice.png"` {
+		t.Fatalf("Content-Disposition = %q, want attachment filename pixelparty_claim_alice.png", got)
+	}
+	img, err := png.Decode(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.Bounds().Dx() != 16 || img.Bounds().Dy() != 20 {
+		t.Fatalf("exported PNG dimensions = %dx%d, want 16x20", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+	cInside := color.NRGBAModel.Convert(img.At(2, 2)).(color.NRGBA)
+	if cInside.R != 255 || cInside.G != 0 || cInside.B != 0 || cInside.A != 255 {
+		t.Fatalf("claim pixel (2,2) = %+v, want red", cInside)
+	}
+	cOrigin := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+	if cOrigin.R != 255 || cOrigin.G != 255 || cOrigin.B != 255 || cOrigin.A != 255 {
+		t.Fatalf("claim origin (0,0) = %+v, want white (outside blue pixel excluded)", cOrigin)
+	}
+
+	// 2. inline=1 switches Content-Disposition to inline.
+	recInline := httptest.NewRecorder()
+	handler.ServeHTTP(recInline, httptest.NewRequest(http.MethodGet, "/api/export?claim=alice&inline=1", nil))
+	if recInline.Code != http.StatusOK {
+		t.Fatalf("GET /api/export?claim=alice&inline=1 status = %d", recInline.Code)
+	}
+	if got := recInline.Header().Get("Content-Disposition"); got != `inline; filename="pixelparty_claim_alice.png"` {
+		t.Fatalf("inline Content-Disposition = %q", got)
+	}
+
+	// 3. ?claim=mine uses caller identity when not auth-gated.
+	mineReq := httptest.NewRequest(http.MethodGet, "/api/export?claim=mine", nil)
+	mineReq.Header.Set("X-PixelParty-User", "Alice")
+	mineRec := httptest.NewRecorder()
+	handler.ServeHTTP(mineRec, mineReq)
+	if mineRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/export?claim=mine status = %d: %s", mineRec.Code, mineRec.Body.String())
+	}
+	if got := mineRec.Header().Get("Content-Disposition"); got != `attachment; filename="pixelparty_claim_alice.png"` {
+		t.Fatalf("mine Content-Disposition = %q", got)
+	}
+
+	// 4. Unknown owner returns 404.
+	missingRec := httptest.NewRecorder()
+	handler.ServeHTTP(missingRec, httptest.NewRequest(http.MethodGet, "/api/export?claim=nobody", nil))
+	if missingRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/export?claim=nobody status = %d, want 404", missingRec.Code)
+	}
+
+	// 5. With auth enabled, ?claim=mine without session cookie returns 401.
+	ctx := t.Context()
+	stAuth, err := store.Open(ctx, filepath.Join(t.TempDir(), "srv_auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stAuth.Close() }()
+	cmAuth, err := claims.New(ctx, stAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wAuth := world.New(stAuth, 64, time.Hour)
+	defer func() { _ = wAuth.Close(context.Background()) }()
+	am := auth.New(stAuth, auth.Config{
+		ClientID: "cid",
+		BaseURL:  "https://pixelparty.mrpoundsign.com",
+	})
+	hAuth := hub.New(wAuth, stAuth, hub.WithAuth(am))
+	hAuth.SetClaims(cmAuth)
+	defer hAuth.Shutdown()
+	authSrv := New(wAuth, hAuth, stAuth, cmAuth, fstest.MapFS{"index.html": {Data: []byte("ok")}}, WithAuth(am))
+
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/export?claim=mine", nil)
+	unauthReq.Header.Set("X-PixelParty-User", "Alice")
+	unauthRec := httptest.NewRecorder()
+	authSrv.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("auth-enabled GET /api/export?claim=mine without session status = %d, want 401", unauthRec.Code)
+	}
+}
