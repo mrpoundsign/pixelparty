@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.2.0 — 2026-12-08
+
 ### Added
 - **Pixel-Art Studio Toolkit**:
   - **Auto-Checkerboarding & Ordered Dithering**: `Solid`, `50% Checker`, `Dual Checker` (alternates Primary/Secondary), `25% Bayer`, and `75% Bayer` world-aligned patterns across Pencil, Bucket Fill, and Shapes.
