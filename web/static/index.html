@@ -60,6 +60,12 @@
   <main class="workspace">
     <section class="stage-column" aria-label="Pixel canvas viewport">
       <div id="clipboard-toolbar" class="clipboard-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Selection and stamp actions" aria-controls="pixel-canvas">
+        <div class="toolbar-group" role="group" aria-label="History and outline">
+          <button type="button" id="btn-undo" class="tb-btn" aria-disabled="true" title="Undo (Ctrl+Z)">Undo</button>
+          <button type="button" id="btn-redo" class="tb-btn" aria-disabled="true" title="Redo (Ctrl+Y / Ctrl+Shift+Z)">Redo</button>
+          <button type="button" id="btn-outline" class="tb-btn" aria-disabled="true" title="Add 1px outline to active selection, paste stamp, or draft layer">Outline</button>
+        </div>
+        <span class="toolbar-sep" role="separator" aria-orientation="vertical"></span>
         <div class="toolbar-group" role="group" aria-label="Selection actions">
           <button type="button" id="btn-sel-copy" class="tb-btn" aria-disabled="true" title="Copy selection (Ctrl+C)">Copy</button>
           <button type="button" id="btn-sel-cut" class="tb-btn" aria-disabled="true" title="Cut selection (Ctrl+X)">Cut</button>
@@ -90,13 +96,34 @@
           <a id="btn-banner-twitch-login" class="twitch-btn twitch-btn-sm" href="/auth/twitch/login">Sign in with Twitch</a>
           <button type="button" id="btn-banner-starter" class="ghost-btn">Go to #welcome</button>
         </div>
-        <div id="canvas-quick-controls" class="canvas-quick-controls" role="group" aria-label="Quick drawing tools and color">
+        <div id="rate-limit-banner" class="rate-limit-banner" role="alert" hidden>
+          <span id="rate-limit-text">Drawing too fast — rate limit reached. Release the button and pause a moment.</span>
+          <button type="button" id="btn-rate-limit-dismiss" class="ghost-btn mini-btn" aria-label="Dismiss rate limit notice">Got it</button>
+        </div>
+        <div id="minimap-panel" class="minimap-panel" hidden aria-label="1x preview window">
+          <div class="minimap-header">
+            <button type="button" id="minimap-drag-handle" class="drag-handle" aria-label="1x preview handle. Use arrow keys to move.">1× Preview</button>
+            <div class="minimap-header-actions">
+              <button type="button" id="btn-minimap-dock" class="icon-btn minimap-btn" title="Cycle preview corner" aria-label="Move preview corner">⌖</button>
+              <button type="button" id="btn-minimap-close" class="icon-btn minimap-btn" title="Hide 1x preview" aria-label="Hide 1x preview">×</button>
+            </div>
+          </div>
+          <canvas id="minimap-canvas" width="160" height="120" aria-label="1x scale preview"></canvas>
+        </div>
+        <div id="canvas-quick-controls" class="canvas-quick-controls" role="group" aria-label="Quick drawing tools, color, and layers">
           <button type="button" id="btn-canvas-tool" class="canvas-chip" popovertarget="canvas-tool-popover" aria-label="Choose tool and brush size">
             <span id="canvas-tool-icon" class="canvas-chip-icon" aria-hidden="true"></span>
             <span id="canvas-tool-size" class="canvas-chip-badge">1px</span>
           </button>
           <button type="button" id="btn-canvas-color" class="canvas-chip" popovertarget="canvas-color-popover" aria-label="Choose drawing color">
-            <span id="canvas-color-swatch" class="canvas-color-dot" aria-hidden="true"></span>
+            <span class="canvas-color-stack" aria-hidden="true">
+              <span id="canvas-color-swatch" class="canvas-color-dot"></span>
+              <span id="canvas-color-secondary-swatch" class="canvas-color-dot-sec"></span>
+            </span>
+          </button>
+          <button type="button" id="btn-canvas-layers" class="canvas-chip" popovertarget="canvas-layers-popover" aria-label="Manage client-side draft layers and reference image">
+            <svg class="canvas-chip-svg" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 14 5 8 8 2 5Z"/><path d="M2 8l6 3 6-3"/><path d="M2 11l6 3 6-3"/></svg>
+            <span id="canvas-layer-badge" class="canvas-chip-badge">Live</span>
           </button>
         </div>
         <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
@@ -112,7 +139,7 @@
           </div>
         </div>
         <div id="canvas-tool-grid" class="tool-grid" role="group" aria-label="Canvas tools">
-          <button type="button" class="tool-btn is-active" data-tool="pencil" aria-pressed="true" title="Pencil (P / B)">
+          <button type="button" class="tool-btn is-active" data-tool="pencil" aria-pressed="true" title="Pencil (P)">
             <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3Z"/></svg>
             <span class="tool-label">Pencil</span>
             <kbd class="tool-key">P</kbd>
@@ -121,6 +148,16 @@
             <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 13h6.5"/><path d="M9.6 3.1a1.4 1.4 0 0 1 2 0l1.8 1.8a1.4 1.4 0 0 1 0 2L7.7 12.6a1.4 1.4 0 0 1-1 .4H4.8L2.6 10.8a1.4 1.4 0 0 1 0-2Z"/></svg>
             <span class="tool-label">Eraser</span>
             <kbd class="tool-key">E</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="fill" aria-pressed="false" title="Bucket Flood Fill (B)">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 7.5 8.8 3.2l4 4L8.5 11.5a1.5 1.5 0 0 1-2.1 0l-1.9-1.9a1.5 1.5 0 0 1 0-2.1Z"/><path d="M13 10.2c0 0 1.4 1.5 1.4 2.4a1.4 1.4 0 1 1-2.8 0c0-.9 1.4-2.4 1.4-2.4Z" fill="currentColor" stroke="none"/></svg>
+            <span class="tool-label">Bucket</span>
+            <kbd class="tool-key">B</kbd>
+          </button>
+          <button type="button" class="tool-btn" data-tool="shade" aria-pressed="false" title="Shading Brush (D) — hold Shift to invert lighten/darken">
+            <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="M8 2.8A5.2 5.2 0 0 1 8 13.2Z" fill="currentColor" stroke="none"/></svg>
+            <span class="tool-label">Shade</span>
+            <kbd class="tool-key">D</kbd>
           </button>
           <button type="button" class="tool-btn" data-tool="line" aria-pressed="false" title="Line (L) — hold Shift to snap 45°">
             <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="13" x2="13" y2="3"/><circle cx="3" cy="13" r="1.2" fill="currentColor"/><circle cx="13" cy="3" r="1.2" fill="currentColor"/></svg>
@@ -147,7 +184,7 @@
             <span class="tool-label">Pan</span>
             <kbd class="tool-key">H</kbd>
           </button>
-          <button type="button" class="tool-btn" data-tool="select" aria-pressed="false" title="Marquee Select (S / M / X) — Copy, Cut, Paste, or Export">
+          <button type="button" class="tool-btn" data-tool="select" aria-pressed="false" title="Marquee Select (S / M) — Copy, Cut, Paste, or Export">
             <svg class="tool-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1" stroke-dasharray="2.5 2"/></svg>
             <span class="tool-label">Select</span>
             <kbd class="tool-key">S</kbd>
@@ -159,22 +196,133 @@
           <button type="button" class="size-btn" data-size="4" aria-pressed="false" title="Brush size 4 (Key 3 or [ / ])">4</button>
           <button type="button" class="size-btn" data-size="6" aria-pressed="false" title="Brush size 6 (Key 4 or [ / ])">6</button>
         </div>
+        <div class="popover-section">
+          <span class="popover-sublabel">Pattern &amp; Auto-Checkerboard</span>
+          <div class="seg-row" role="group" aria-label="Dither pattern">
+            <button type="button" class="seg-btn is-active" data-dither="solid" aria-pressed="true" title="Solid pixels">Solid</button>
+            <button type="button" class="seg-btn" data-dither="checker" aria-pressed="false" title="50% checkerboard (skips alternate pixels)">Checker</button>
+            <button type="button" class="seg-btn" data-dither="checker-dual" aria-pressed="false" title="Alternates primary and secondary colors">Dual</button>
+            <button type="button" class="seg-btn" data-dither="bayer25" aria-pressed="false" title="25% Bayer ordered dither">25%</button>
+            <button type="button" class="seg-btn" data-dither="bayer75" aria-pressed="false" title="75% Bayer ordered dither">75%</button>
+          </div>
+        </div>
+        <div class="popover-section">
+          <div class="popover-subrow">
+            <span class="popover-sublabel">Symmetry</span>
+            <button type="button" id="btn-sym-center" class="ghost-btn mini-btn" title="Place symmetry axis at owned claim or viewport center">Center Axis</button>
+          </div>
+          <div class="seg-row" role="group" aria-label="Symmetry mirror axes">
+            <button type="button" class="seg-btn is-active" data-sym="off" aria-pressed="true">Off</button>
+            <button type="button" class="seg-btn" data-sym="h" aria-pressed="false" title="Mirror horizontally">Horiz</button>
+            <button type="button" class="seg-btn" data-sym="v" aria-pressed="false" title="Mirror vertically">Vert</button>
+            <button type="button" class="seg-btn" data-sym="quad" aria-pressed="false" title="4-way mirror">Quad</button>
+          </div>
+        </div>
+        <div id="shade-options-row" class="popover-toggles" aria-label="Shading brush options">
+          <label class="popover-check"><input type="checkbox" id="opt-shade-darken"><span>Shade: Darken</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-shade-hueshift" checked><span>Hue-shift</span></label>
+        </div>
         <div class="popover-toggles">
+          <label class="popover-check" title="Clean L-shaped jaggies on 1px pencil strokes"><input type="checkbox" id="opt-pixel-perfect"><span>Pixel-perfect</span></label>
           <label class="popover-check"><input type="checkbox" id="opt-fill"><span>Fill shapes</span><kbd class="tool-key">F</kbd></label>
           <label class="popover-check"><input type="checkbox" id="opt-grid" checked><span>Pixel grid (≥4×)</span><kbd class="tool-key">G</kbd></label>
           <label class="popover-check"><input type="checkbox" id="opt-show-claims" checked><span>Show claims</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-minimap"><span>1× Preview</span></label>
+        </div>
+        <div class="popover-inline-field">
+          <label for="opt-tile-grid" class="popover-sublabel">Tile Sub-Grid</label>
+          <select id="opt-tile-grid" class="compact-select">
+            <option value="0">Off</option>
+            <option value="8">8×8</option>
+            <option value="16">16×16</option>
+            <option value="32">32×32</option>
+            <option value="64">64×64</option>
+          </select>
         </div>
       </div>
 
-      <div id="canvas-color-popover" popover="auto" class="canvas-popover" aria-label="Drawing colors">
+      <div id="canvas-color-popover" popover="auto" class="canvas-popover" aria-label="Drawing colors and palettes">
         <div class="canvas-popover-header">
-          <span class="panel-heading">Color</span>
+          <span class="panel-heading">Color &amp; Palette</span>
+          <button type="button" id="btn-swap-colors" class="ghost-btn mini-btn" title="Swap primary &amp; secondary colors (X)">Swap <kbd class="tool-key">X</kbd></button>
+        </div>
+        <div class="color-slots-row" role="group" aria-label="Primary and secondary color slots">
+          <button type="button" id="btn-slot-primary" class="color-slot-btn is-active" aria-pressed="true" title="Edit Primary color (left-click swatches)">
+            <span id="slot-primary-chip" class="color-slot-chip"></span>
+            <span>Primary</span>
+          </button>
+          <button type="button" id="btn-slot-secondary" class="color-slot-btn" aria-pressed="false" title="Edit Secondary color (right-click / Shift+click swatches)">
+            <span id="slot-secondary-chip" class="color-slot-chip"></span>
+            <span>Secondary</span>
+          </button>
         </div>
         <div class="color-controls">
           <input type="color" id="color-picker" value="#1e293b" aria-label="Choose custom color">
           <input type="text" id="color-hex" value="#1e293b" maxlength="7" aria-label="Hex color code" autocorrect="off" autocapitalize="none" spellcheck="false">
         </div>
-        <div id="palette-swatches" class="swatch-grid popover-swatch-grid" role="group" aria-label="Color palette"></div>
+        <div id="recent-colors-wrap" class="recent-colors-wrap" hidden>
+          <span class="popover-sublabel">Recent</span>
+          <div id="recent-colors" class="recent-swatch-row" role="group" aria-label="Recent colors"></div>
+        </div>
+        <div class="popover-inline-field">
+          <select id="palette-preset" class="compact-select" aria-label="Palette preset">
+            <option value="pixelparty">PixelParty 32</option>
+            <option value="pico8">PICO-8 (16)</option>
+            <option value="sweetie16">Sweetie 16</option>
+            <option value="endesga32">Endesga 32</option>
+            <option value="apollo">Apollo (24)</option>
+            <option value="gameboy">GameBoy (4)</option>
+          </select>
+          <button type="button" id="btn-palette-import" class="ghost-btn mini-btn" title="Paste Lospec .hex or GIMP .gpl palette">Import</button>
+        </div>
+        <div id="palette-import-box" class="palette-import-box" hidden>
+          <textarea id="palette-import-text" rows="3" placeholder="Paste #rrggbb hex list or GIMP .gpl lines..." aria-label="Custom palette hex or gpl text"></textarea>
+          <div class="palette-import-actions">
+            <button type="button" id="btn-palette-import-apply" class="primary-btn mini-btn">Apply Palette</button>
+          </div>
+        </div>
+        <div id="palette-swatches" class="swatch-grid popover-swatch-grid" role="group" aria-label="Color palette (click for Primary, Shift+click for Secondary)"></div>
+      </div>
+
+      <div id="canvas-layers-popover" popover="auto" class="canvas-popover layers-popover" aria-label="Client-side layers and reference image">
+        <div class="canvas-popover-header">
+          <span class="panel-heading">Session Layers</span>
+          <button type="button" id="btn-layer-add" class="primary-btn mini-btn" title="Create a new local draft layer">+ Layer</button>
+        </div>
+        <p id="layer-mode-hint" class="hint layer-hint">Drawing directly on the shared live canvas.</p>
+        <ul id="layers-list" class="layers-list" aria-label="Layer stack"></ul>
+        <div class="layer-commit-row">
+          <button type="button" id="btn-layer-commit" class="primary-btn mini-btn" disabled title="Send active draft layer to shared live canvas">Commit Layer</button>
+          <button type="button" id="btn-layer-commit-all" class="ghost-btn mini-btn" disabled title="Composite visible draft layers and commit to live canvas">Commit All</button>
+          <button type="button" id="btn-layer-outline" class="ghost-btn mini-btn" disabled title="Add 1px primary-color outline around active draft layer">Outline 1px</button>
+        </div>
+        <div id="layer-commit-progress-row" class="layer-commit-progress-row" hidden>
+          <span id="layer-commit-status" class="mono-readout hint"></span>
+          <button type="button" id="btn-layer-commit-cancel" class="danger-btn mini-btn">Cancel</button>
+        </div>
+        <div class="ref-section">
+          <div class="popover-subrow">
+            <span class="popover-sublabel">Reference Trace Image</span>
+            <input type="file" id="ref-image-input" accept="image/*" hidden>
+            <button type="button" id="btn-ref-load" class="ghost-btn mini-btn">Load Image</button>
+          </div>
+          <div id="ref-controls" class="ref-controls" hidden>
+            <div class="slider-row">
+              <label for="ref-opacity" class="popover-sublabel">Opacity</label>
+              <input type="range" id="ref-opacity" class="studio-slider" min="5" max="100" step="1" value="35">
+              <span id="ref-opacity-val" class="mono-readout hint">35%</span>
+            </div>
+            <div class="ref-btn-row">
+              <button type="button" id="btn-ref-move" class="ghost-btn mini-btn" aria-pressed="false" title="Drag reference image on canvas">Move</button>
+              <button type="button" id="btn-ref-fit-view" class="ghost-btn mini-btn">Fit View</button>
+              <button type="button" id="btn-ref-fit-claim" class="ghost-btn mini-btn">Fit Claim</button>
+              <button type="button" id="btn-ref-smaller" class="ghost-btn mini-btn" title="Scale down 0.5×">−½</button>
+              <button type="button" id="btn-ref-larger" class="ghost-btn mini-btn" title="Scale up 2×">+2×</button>
+              <button type="button" id="btn-ref-vis" class="ghost-btn mini-btn">Hide</button>
+              <button type="button" id="btn-ref-remove" class="danger-btn mini-btn">×</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <footer class="telemetry-bar">
@@ -545,15 +693,18 @@
     </div>
     <div class="help-body">
       <ul class="help-list">
-        <li><strong>Tools &amp; Hotkeys:</strong> Pencil (<kbd>P</kbd>/<kbd>B</kbd>), Eraser (<kbd>E</kbd>), Line (<kbd>L</kbd>), Square (<kbd>R</kbd>), Circle (<kbd>C</kbd>), Eyedropper (<kbd>I</kbd> or <kbd>Alt</kbd>+click), Pan (<kbd>H</kbd>), Select (<kbd>S</kbd>/<kbd>M</kbd>/<kbd>X</kbd>), Toggle Fill (<kbd>F</kbd>), Toggle Grid (<kbd>G</kbd>), Brush Size (<kbd>1</kbd>–<kbd>4</kbd> or <kbd>[</kbd> / <kbd>]</kbd>), Help (<kbd>?</kbd>).</li>
+        <li><strong>Tools &amp; Hotkeys:</strong> Pencil (<kbd>P</kbd>), Eraser (<kbd>E</kbd>), Bucket Fill (<kbd>B</kbd>), Shade (<kbd>D</kbd>), Line (<kbd>L</kbd>), Square (<kbd>R</kbd>), Circle (<kbd>C</kbd>), Eyedropper (<kbd>I</kbd> or <kbd>Alt</kbd>+click), Pan (<kbd>H</kbd>), Select (<kbd>S</kbd>/<kbd>M</kbd>), Swap Primary/Secondary (<kbd>X</kbd>), Toggle Fill (<kbd>F</kbd>), Toggle Grid (<kbd>G</kbd>), Brush Size (<kbd>1</kbd>–<kbd>4</kbd> or <kbd>[</kbd> / <kbd>]</kbd>), Undo (<kbd>Ctrl+Z</kbd>), Redo (<kbd>Ctrl+Y</kbd>), Help (<kbd>?</kbd>).</li>
+        <li><strong>Pixel-Art Studio Modes:</strong> Open the Tool chip for <em>Auto-Checkerboard / Bayer Dithering</em>, <em>Pixel-Perfect</em> 1px corner cleanup, <em>Horizontal/Vertical/Quad Symmetry</em>, <em>Tile Sub-Grid</em>, and the draggable <em>1× Preview</em> window. Hold <kbd>Shift</kbd> with the Shade brush to invert lighten/darken.</li>
+        <li><strong>Client-Side Session Layers &amp; Trace Image:</strong> Click the <em>Layers</em> chip on the canvas to sketch privately on per-session local layers (auto-saved in IndexedDB) with opacity sliders, lock, merge down, 1px auto-outline, a reference trace image overlay, and paced <em>Commit Layer</em> uploading.</li>
+        <li><strong>Palettes &amp; Dual Colors:</strong> Hold <kbd>Shift</kbd>+click (or right-click) any swatch to set your Secondary color for Dual Checkerboard mode, or switch presets / paste Lospec <code>.hex</code> or GIMP <code>.gpl</code> palettes.</li>
         <li><strong>Constrain Shapes:</strong> Hold <kbd>Shift</kbd> while dragging Line (45° snap), Square, or Circle.</li>
         <li><strong>Pan:</strong> Hold <kbd>Space</kbd> + drag, Middle-click drag, Right-click drag, Pan tool (<kbd>H</kbd>), or Arrow keys.</li>
         <li><strong>Zoom &amp; Pinch:</strong> Pinch with two fingers (or drag with two fingers to pan), mouse wheel, or <kbd>+</kbd> / <kbd>-</kbd> (viewport capped at 800×600 pixels).</li>
-        <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (<kbd>M</kbd>/<kbd>X</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em> / <em>Overlay</em>.</li>
-        <li><strong>Paste Ghost Stamp:</strong> Press <kbd>Ctrl+V</kbd> (or click <em>Paste</em>) to float a ghost preview under your cursor; click (or touch-drag and release) to stamp repeatedly. Flip/Rotate or toggle <em>Skip White</em> in the bar; press <kbd>Esc</kbd> to exit.</li>
+        <li><strong>Select / Copy / Cut:</strong> Press <kbd>S</kbd> (<kbd>M</kbd>) and drag to select (hold <kbd>Shift</kbd> for square). <kbd>Ctrl+C</kbd> copies, <kbd>Ctrl+X</kbd> cuts, <kbd>Delete</kbd> erases, or click <em>Export</em> / <em>Overlay</em>.</li>
+        <li><strong>Paste Ghost Stamp:</strong> Press <kbd>Ctrl+V</kbd> (or click <em>Paste</em>) to float a ghost preview under your cursor; click (or touch-drag and release) to stamp repeatedly. Click <em>Outline</em> to add a 1px border, Flip/Rotate, or toggle <em>Skip White</em>; press <kbd>Esc</kbd> to exit.</li>
         <li><strong>Hashtag Bookmarks:</strong> Visit <code>/#anyword</code> in the URL bar to hash deterministically into 64-bit world space.</li>
         <li><strong>Live Overlay (OBS / Screens):</strong> Drag any selection and click <em>Overlay</em>, pick <em>Claim</em> in the Overlay dialog to track your personal claim, or visit <code>/overlay/&lt;tag&gt;/&lt;W&gt;x&lt;H&gt;</code>, <code>/overlay/&lt;x0&gt;,&lt;y0&gt;..&lt;x1&gt;,&lt;y1&gt;</code>, or <code>/overlay/claim/&lt;user&gt;</code> for a live read-only view up to 1920×1080.</li>
-        <li><strong>Claims &amp; RBAC:</strong> Click <em>Claim</em> in the toolbar (always available) or <em>Claims</em> → <em>Manage</em> to claim a 512×512 plot centered on your viewport (or a smaller custom selection). One claim per user, no overlaps with others (claiming again warns and lets you overwrite); grant collaborators <code>editor</code> or <code>admin</code> roles, toggle <em>Show claims</em> in View, or search claims by username.</li>
+        <li><strong>Claims &amp; RBAC:</strong> Click <em>Claim</em> in the toolbar (always available) or <em>Claims</em> → <em>Manage</em> to claim a 512×512 plot centered on your viewport (or a smaller custom selection). One claim per user, no overlaps with others (claiming again warns and lets you overwrite); grant collaborators <code>editor</code> or <code>admin</code> roles, toggle <em>Show claims</em> in Tools, or search claims by username.</li>
         <li><strong>Regional Chat:</strong> Chat is scoped to your local 2048×2048 region (plus neighboring 3×3 cells). Click any message coordinate to jump there.</li>
       </ul>
       <div class="dialog-actions">

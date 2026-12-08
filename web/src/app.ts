@@ -18,6 +18,7 @@ import {
 import {
   TOOL,
   MAX_STROKE_POINTS,
+  rasterizeLine,
   rasterizeShape,
   rasterizeStroke,
   brushDisk,
@@ -91,26 +92,60 @@ import {
   computePinchCamera,
   type PinchPoint,
 } from './touch.ts';
-
-const PALETTE = [
-  '#000000', '#1e293b', '#475569', '#94a3b8', '#cbd5e1', '#ffffff', '#ef4444', '#f97316',
-  '#f59e0b', '#eab308', '#84cc16', '#22c55e', '#10b981', '#14b8a6', '#06b6d4', '#0ea5e9',
-  '#3b82f6', '#6366f1', '#8b5cf6', '#a855f7', '#d946ef', '#ec4899', '#f43f5e', '#881337',
-  '#7c2d12', '#78350f', '#365314', '#14532d', '#164e63', '#1e3a8a', '#3b0764', '#500724',
-] as const;
+import {
+  PALETTE_PRESETS,
+  MAX_FLOOD_FILL_PIXELS,
+  ditherColorAt,
+  isPixelPerfectCorner,
+  expandSymmetryPoints,
+  shadeColor,
+  floodFillBounded,
+  colorsEqual,
+  computeOutlinePoints,
+  outlineClipboardBuffer,
+  parsePaletteText,
+  modPos,
+  type RGB,
+  type DitherMode,
+  type SymmetryMode,
+  type WorldBounds,
+  type WorldPixel,
+} from './editor.ts';
+import {
+  createDraftLayer,
+  getLayerPixel,
+  setLayerPixel,
+  clearLayer,
+  layerPixelCount,
+  layerAllPixels,
+  compositeVisibleLayers,
+  mergeLayerDown,
+  serializeLayers,
+  deserializeLayers,
+  batchWorldPixels,
+  HistoryStack,
+  type DraftLayerData,
+  type HistoryEntry,
+  type PixelDiff,
+} from './layers.ts';
 
 const ZOOM_LEVELS = [1, 2, 4, 8, 16] as const;
 const MAX_LOCAL_CHUNKS = 128;
 
-type ToolName = 'pencil' | 'eraser' | 'line' | 'rect' | 'circle' | 'eyedropper' | 'pan' | 'select' | 'paste';
-type DragMode = '' | 'draw' | 'shape' | 'pan' | 'select' | 'paste-position';
+type ToolName =
+  | 'pencil'
+  | 'eraser'
+  | 'fill'
+  | 'shade'
+  | 'line'
+  | 'rect'
+  | 'circle'
+  | 'eyedropper'
+  | 'pan'
+  | 'select'
+  | 'paste';
+type DragMode = '' | 'draw' | 'shape' | 'pan' | 'select' | 'paste-position' | 'move-ref' | 'move-sym';
 type AfterSelectAction = '' | 'export' | 'overlay' | 'claim';
-
-interface RGB {
-  r: number;
-  g: number;
-  b: number;
-}
 
 interface AppState {
   username: string;
@@ -131,6 +166,21 @@ interface AppState {
   previousTool: Exclude<ToolName, 'paste'>;
   brushSize: number;
   rgb: RGB;
+  secondaryRgb: RGB;
+  activeColorSlot: 'primary' | 'secondary';
+  ditherMode: DitherMode;
+  pixelPerfect: boolean;
+  symmetryMode: SymmetryMode;
+  symmetryAxisX: bigint;
+  symmetryAxisY: bigint;
+  symAxisPlaced: boolean;
+  tileGridSize: number;
+  shadeDarken: boolean;
+  shadeHueShift: boolean;
+  recentColors: string[];
+  activePaletteId: string;
+  customPalette: string[];
+  minimapVisible: boolean;
   activeTag: string;
   bookmarkCenter: { x: bigint; y: bigint } | null;
   hoverWX: bigint;
@@ -213,10 +263,16 @@ const overlayCtx = mustContext2D(overlayCanvas);
 const guestReadonlyBanner = byId<HTMLDivElement>('guest-readonly-banner');
 const btnBannerTwitchLogin = byId<HTMLAnchorElement>('btn-banner-twitch-login');
 const btnBannerStarter = byId<HTMLButtonElement>('btn-banner-starter');
+const rateLimitBanner = byId<HTMLDivElement>('rate-limit-banner');
+const rateLimitText = byId<HTMLSpanElement>('rate-limit-text');
+const btnRateLimitDismiss = byId<HTMLButtonElement>('btn-rate-limit-dismiss');
 const toastEl = byId<HTMLDivElement>('toast');
 const a11yStatus = byId<HTMLParagraphElement>('a11y-status');
 
 const clipboardToolbar = byId<HTMLDivElement>('clipboard-toolbar');
+const btnUndo = byId<HTMLButtonElement>('btn-undo');
+const btnRedo = byId<HTMLButtonElement>('btn-redo');
+const btnOutline = byId<HTMLButtonElement>('btn-outline');
 const btnSelCopy = byId<HTMLButtonElement>('btn-sel-copy');
 const btnSelCut = byId<HTMLButtonElement>('btn-sel-cut');
 const btnSelExport = byId<HTMLButtonElement>('btn-sel-export');
@@ -254,13 +310,66 @@ const paletteGrid = byId<HTMLDivElement>('palette-swatches');
 const optFill = byId<HTMLInputElement>('opt-fill');
 const optGrid = byId<HTMLInputElement>('opt-grid');
 const optShowClaims = byId<HTMLInputElement>('opt-show-claims');
+const optPixelPerfect = byId<HTMLInputElement>('opt-pixel-perfect');
+const optShadeDarken = byId<HTMLInputElement>('opt-shade-darken');
+const optShadeHueShift = byId<HTMLInputElement>('opt-shade-hueshift');
+const optMinimap = byId<HTMLInputElement>('opt-minimap');
+const optTileGrid = byId<HTMLSelectElement>('opt-tile-grid');
+const btnSymCenter = byId<HTMLButtonElement>('btn-sym-center');
 
 const btnCanvasTool = byId<HTMLButtonElement>('btn-canvas-tool');
 const canvasToolIcon = byId<HTMLSpanElement>('canvas-tool-icon');
 const canvasToolSize = byId<HTMLSpanElement>('canvas-tool-size');
 const canvasColorSwatch = byId<HTMLSpanElement>('canvas-color-swatch');
+const canvasColorSecSwatch = byId<HTMLSpanElement>('canvas-color-secondary-swatch');
+const btnCanvasLayers = byId<HTMLButtonElement>('btn-canvas-layers');
+const canvasLayerBadge = byId<HTMLSpanElement>('canvas-layer-badge');
 const canvasToolPopover = byId<HTMLDivElement>('canvas-tool-popover');
 const canvasColorPopover = byId<HTMLDivElement>('canvas-color-popover');
+const canvasLayersPopover = byId<HTMLDivElement>('canvas-layers-popover');
+
+const btnSlotPrimary = byId<HTMLButtonElement>('btn-slot-primary');
+const btnSlotSecondary = byId<HTMLButtonElement>('btn-slot-secondary');
+const slotPrimaryChip = byId<HTMLSpanElement>('slot-primary-chip');
+const slotSecondaryChip = byId<HTMLSpanElement>('slot-secondary-chip');
+const btnSwapColors = byId<HTMLButtonElement>('btn-swap-colors');
+const recentColorsWrap = byId<HTMLDivElement>('recent-colors-wrap');
+const recentColorsEl = byId<HTMLDivElement>('recent-colors');
+const palettePresetSelect = byId<HTMLSelectElement>('palette-preset');
+const btnPaletteImport = byId<HTMLButtonElement>('btn-palette-import');
+const paletteImportBox = byId<HTMLDivElement>('palette-import-box');
+const paletteImportText = byId<HTMLTextAreaElement>('palette-import-text');
+const btnPaletteImportApply = byId<HTMLButtonElement>('btn-palette-import-apply');
+
+const btnLayerAdd = byId<HTMLButtonElement>('btn-layer-add');
+const layerModeHint = byId<HTMLParagraphElement>('layer-mode-hint');
+const layersListEl = byId<HTMLUListElement>('layers-list');
+const btnLayerCommit = byId<HTMLButtonElement>('btn-layer-commit');
+const btnLayerCommitAll = byId<HTMLButtonElement>('btn-layer-commit-all');
+const btnLayerOutline = byId<HTMLButtonElement>('btn-layer-outline');
+const layerCommitProgressRow = byId<HTMLDivElement>('layer-commit-progress-row');
+const layerCommitStatus = byId<HTMLSpanElement>('layer-commit-status');
+const btnLayerCommitCancel = byId<HTMLButtonElement>('btn-layer-commit-cancel');
+
+const refImageInput = byId<HTMLInputElement>('ref-image-input');
+const btnRefLoad = byId<HTMLButtonElement>('btn-ref-load');
+const refControlsEl = byId<HTMLDivElement>('ref-controls');
+const refOpacityInput = byId<HTMLInputElement>('ref-opacity');
+const refOpacityVal = byId<HTMLSpanElement>('ref-opacity-val');
+const btnRefMove = byId<HTMLButtonElement>('btn-ref-move');
+const btnRefFitView = byId<HTMLButtonElement>('btn-ref-fit-view');
+const btnRefFitClaim = byId<HTMLButtonElement>('btn-ref-fit-claim');
+const btnRefSmaller = byId<HTMLButtonElement>('btn-ref-smaller');
+const btnRefLarger = byId<HTMLButtonElement>('btn-ref-larger');
+const btnRefVis = byId<HTMLButtonElement>('btn-ref-vis');
+const btnRefRemove = byId<HTMLButtonElement>('btn-ref-remove');
+
+const minimapPanel = byId<HTMLDivElement>('minimap-panel');
+const minimapDragHandle = byId<HTMLButtonElement>('minimap-drag-handle');
+const btnMinimapDock = byId<HTMLButtonElement>('btn-minimap-dock');
+const btnMinimapClose = byId<HTMLButtonElement>('btn-minimap-close');
+const minimapCanvas = byId<HTMLCanvasElement>('minimap-canvas');
+const minimapCtx = mustContext2D(minimapCanvas);
 
 const claimSearchInput = byId<HTMLInputElement>('claim-search-input');
 const claimSearchResults = byId<HTMLUListElement>('claim-search-results');
@@ -364,6 +473,21 @@ const state: AppState = {
   previousTool: 'pencil',
   brushSize: 1,
   rgb: { r: 30, g: 41, b: 59 },
+  secondaryRgb: { r: 255, g: 255, b: 255 },
+  activeColorSlot: 'primary',
+  ditherMode: 'solid',
+  pixelPerfect: false,
+  symmetryMode: 'off',
+  symmetryAxisX: 0n,
+  symmetryAxisY: 0n,
+  symAxisPlaced: false,
+  tileGridSize: 0,
+  shadeDarken: false,
+  shadeHueShift: true,
+  recentColors: [],
+  activePaletteId: 'pixelparty',
+  customPalette: [],
+  minimapVisible: false,
   activeTag: '',
   bookmarkCenter: null,
   hoverWX: 0n,
@@ -395,6 +519,44 @@ let pendingStroke: PendingStroke | null = null;
 const remoteCursors = new Map<number, RemoteCursor>();
 let clipboard: ClipboardBuffer | null = null;
 let clipboardPreviewCanvas: HTMLCanvasElement | null = null;
+
+// Client-side Layers, History, Reference Image & Paced Commit Queue
+const layerCanvasCache = new Map<
+  string,
+  Map<string, { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; dirty: boolean }>
+>();
+let draftLayers: DraftLayerData[] = [];
+let activeLayerId: 'live' | string = 'live';
+let layerSeq = 1;
+const editHistory = new HistoryStack(40);
+let idbSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface RefImageState {
+  img: HTMLImageElement;
+  x: bigint;
+  y: bigint;
+  w: number;
+  h: number;
+  opacity: number;
+  visible: boolean;
+}
+let refImage: RefImageState | null = null;
+let movingRefImage = false;
+let refDragStartWX = 0n;
+let refDragStartWY = 0n;
+let refOrigX = 0n;
+let refOrigY = 0n;
+
+let shadedThisStroke = new Set<string>();
+let activePixelPerfectTrail: PointTuple[] = [];
+let strokeOriginalPixels = new Map<string, RGB | null>();
+
+let liveCommitCancelFn: (() => void) | null = null;
+type SymAxisHit = '' | 'sym-x' | 'sym-y' | 'sym-xy';
+let symDragKind: SymAxisHit = '';
+let hoverSymKind: SymAxisHit = '';
+let rateLimitedUntilRelease = false;
+let rateLimitBannerTimer: ReturnType<typeof setTimeout> | null = null;
 
 let visibleClaims: Claim[] = [];
 let ownedClaim: Claim | null = null;
@@ -592,7 +754,7 @@ function closePopover(el: HTMLElement): void {
 
 function initPopoverFallback(): void {
   if (HAS_NATIVE_POPOVER) return;
-  const popovers = [canvasToolPopover, canvasColorPopover];
+  const popovers = [canvasToolPopover, canvasColorPopover, canvasLayersPopover];
   document.addEventListener('click', (e) => {
     if (!(e.target instanceof Element)) return;
     const trigger = e.target.closest<HTMLButtonElement>('button[popovertarget]');
@@ -615,45 +777,169 @@ function initPopoverFallback(): void {
   });
 }
 
-function setColor(hex: string): boolean {
-  const parsed = hexToRgb(hex);
-  if (!parsed) return false;
-  state.rgb = parsed;
-  const norm = rgbToHex(parsed.r, parsed.g, parsed.b);
-  colorPicker.value = norm;
-  colorHex.value = norm;
-  canvasColorSwatch.style.backgroundColor = norm;
-  for (const btn of paletteGrid.querySelectorAll<HTMLButtonElement>('.swatch')) {
-    btn.classList.toggle('is-selected', btn.dataset.hex === norm);
-  }
-  return true;
+function syncRangeSlider(el: HTMLInputElement, suffix = '%'): void {
+  el.style.setProperty('--attr-min', el.min || '0');
+  el.style.setProperty('--attr-max', el.max || '100');
+  el.style.setProperty('--control-value', el.value);
+  el.setAttribute('aria-valuetext', `${el.value}${suffix}`);
 }
 
-function buildPalette(): void {
-  for (const hex of PALETTE) {
+function syncColorControlsUI(): void {
+  const primHex = rgbToHex(state.rgb.r, state.rgb.g, state.rgb.b);
+  const secHex = rgbToHex(state.secondaryRgb.r, state.secondaryRgb.g, state.secondaryRgb.b);
+  const activeHex = state.activeColorSlot === 'primary' ? primHex : secHex;
+
+  colorPicker.value = activeHex;
+  colorHex.value = activeHex;
+  canvasColorSwatch.style.backgroundColor = primHex;
+  canvasColorSecSwatch.style.backgroundColor = secHex;
+  slotPrimaryChip.style.backgroundColor = primHex;
+  slotSecondaryChip.style.backgroundColor = secHex;
+
+  const primActive = state.activeColorSlot === 'primary';
+  btnSlotPrimary.classList.toggle('is-active', primActive);
+  btnSlotPrimary.setAttribute('aria-pressed', primActive ? 'true' : 'false');
+  btnSlotSecondary.classList.toggle('is-active', !primActive);
+  btnSlotSecondary.setAttribute('aria-pressed', !primActive ? 'true' : 'false');
+
+  for (const btn of paletteGrid.querySelectorAll<HTMLButtonElement>('.swatch')) {
+    btn.classList.toggle('is-selected', btn.dataset.hex === activeHex);
+  }
+  for (const btn of recentColorsEl.querySelectorAll<HTMLButtonElement>('.swatch')) {
+    btn.classList.toggle('is-selected', btn.dataset.hex === activeHex);
+  }
+}
+
+function recordRecentColor(hex: string): void {
+  const norm = hex.toLowerCase();
+  state.recentColors = [norm, ...state.recentColors.filter((c) => c !== norm)].slice(0, 8);
+  try {
+    localStorage.setItem('pixelparty_recent_colors', JSON.stringify(state.recentColors));
+  } catch {
+    // Ignore storage quota errors
+  }
+  renderRecentColors();
+}
+
+function renderRecentColors(): void {
+  recentColorsEl.textContent = '';
+  if (state.recentColors.length === 0) {
+    recentColorsWrap.hidden = true;
+    return;
+  }
+  recentColorsWrap.hidden = false;
+  for (const hex of state.recentColors) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'swatch';
     btn.style.backgroundColor = hex;
     btn.dataset.hex = hex;
-    btn.title = hex;
-    btn.setAttribute('aria-label', `Color ${hex}`);
-    btn.addEventListener('click', () => {
-      setColor(hex);
-      if (
-        state.tool === 'eraser' ||
-        state.tool === 'eyedropper' ||
-        state.tool === 'pan' ||
-        state.tool === 'select' ||
-        state.tool === 'paste'
-      ) {
+    btn.title = `${hex} (Shift+click for Secondary)`;
+    btn.setAttribute('aria-label', `Recent color ${hex}`);
+    btn.addEventListener('click', (e) => {
+      const slot = e.shiftKey ? 'secondary' : state.activeColorSlot;
+      setColor(hex, slot);
+      if (slot === 'primary' && (state.tool === 'eraser' || state.tool === 'eyedropper' || state.tool === 'pan' || state.tool === 'select' || state.tool === 'paste')) {
         selectTool('pencil');
       }
-      closePopover(canvasColorPopover);
+      if (!e.shiftKey) closePopover(canvasColorPopover);
+    });
+    btn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      setColor(hex, 'secondary');
+      showToast(`Secondary color: ${hex}`);
+    });
+    recentColorsEl.appendChild(btn);
+  }
+  syncColorControlsUI();
+}
+
+function setColor(hex: string, slot: 'primary' | 'secondary' = state.activeColorSlot, trackRecent = true): boolean {
+  const parsed = hexToRgb(hex);
+  if (!parsed) return false;
+  const norm = rgbToHex(parsed.r, parsed.g, parsed.b);
+  if (slot === 'primary') {
+    state.rgb = parsed;
+  } else {
+    state.secondaryRgb = parsed;
+  }
+  if (trackRecent) {
+    recordRecentColor(norm);
+  } else {
+    syncColorControlsUI();
+  }
+  return true;
+}
+
+function setActiveColorSlot(slot: 'primary' | 'secondary'): void {
+  state.activeColorSlot = slot;
+  syncColorControlsUI();
+}
+
+function swapPrimarySecondaryColors(): void {
+  const prev = state.rgb;
+  state.rgb = state.secondaryRgb;
+  state.secondaryRgb = prev;
+  syncColorControlsUI();
+  showToast(`Swapped colors (${rgbToHex(state.rgb.r, state.rgb.g, state.rgb.b)})`);
+}
+
+function renderPaletteSwatches(colors: readonly string[]): void {
+  paletteGrid.textContent = '';
+  for (const hex of colors) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'swatch';
+    btn.style.backgroundColor = hex;
+    btn.dataset.hex = hex.toLowerCase();
+    btn.title = `${hex} (Shift+click or right-click = Secondary)`;
+    btn.setAttribute('aria-label', `Color ${hex}`);
+    btn.addEventListener('click', (e) => {
+      const slot = e.shiftKey ? 'secondary' : state.activeColorSlot;
+      setColor(hex, slot);
+      if (slot === 'primary' && (state.tool === 'eraser' || state.tool === 'eyedropper' || state.tool === 'pan' || state.tool === 'select' || state.tool === 'paste')) {
+        selectTool('pencil');
+      }
+      if (!e.shiftKey) closePopover(canvasColorPopover);
+    });
+    btn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      setColor(hex, 'secondary');
+      showToast(`Secondary color: ${hex}`);
     });
     paletteGrid.appendChild(btn);
   }
-  setColor('#1e293b');
+  syncColorControlsUI();
+}
+
+function applyPalettePreset(presetId: string): void {
+  state.activePaletteId = presetId;
+  if (presetId === 'custom' && state.customPalette.length > 0) {
+    renderPaletteSwatches(state.customPalette);
+    return;
+  }
+  const found = PALETTE_PRESETS.find((p) => p.id === presetId) ?? PALETTE_PRESETS[0];
+  state.activePaletteId = found.id;
+  palettePresetSelect.value = found.id;
+  renderPaletteSwatches(found.colors);
+}
+
+function buildPalette(): void {
+  try {
+    const rawRecent = localStorage.getItem('pixelparty_recent_colors');
+    if (rawRecent) {
+      const parsed = JSON.parse(rawRecent) as unknown;
+      if (Array.isArray(parsed)) {
+        state.recentColors = parsed.filter((x): x is string => typeof x === 'string' && hexToRgb(x) !== null).slice(0, 8);
+      }
+    }
+  } catch {
+    // Ignore malformed saved recent colors
+  }
+  applyPalettePreset('pixelparty');
+  renderRecentColors();
+  setColor('#1e293b', 'primary', false);
+  setColor('#ffffff', 'secondary', false);
 }
 
 // --- Coordinate & Chunk cache ---
@@ -840,7 +1126,201 @@ function fillWorldRectLocal(sel: SelectionRect, fillStyle: string): void {
   }
 }
 
+function getActiveDraftLayer(): DraftLayerData | null {
+  if (activeLayerId === 'live') return null;
+  return draftLayers.find((l) => l.id === activeLayerId) ?? null;
+}
+
+function effectiveSymAxis(): readonly [bigint, bigint] {
+  if (state.symAxisPlaced) return [state.symmetryAxisX, state.symmetryAxisY];
+  if (ownedClaim) {
+    return claimCenter(ownedClaim);
+  }
+  return [
+    state.camX + BigInt(Math.floor(state.viewW / 2)),
+    state.camY + BigInt(Math.floor(state.viewH / 2)),
+  ];
+}
+
+function centerSymmetryAxis(): void {
+  const viewMaxX = state.camX + BigInt(state.viewW - 1);
+  const viewMaxY = state.camY + BigInt(state.viewH - 1);
+  const ownedVisible =
+    ownedClaim !== null &&
+    ownedClaim.maxX >= state.camX &&
+    ownedClaim.minX <= viewMaxX &&
+    ownedClaim.maxY >= state.camY &&
+    ownedClaim.minY <= viewMaxY;
+  if (ownedClaim && ownedVisible) {
+    const [cx, cy] = claimCenter(ownedClaim);
+    state.symmetryAxisX = cx;
+    state.symmetryAxisY = cy;
+    showToast(`Symmetry axis centered on ${ownedClaim.owner}'s claim (${cx}, ${cy})`);
+  } else {
+    state.symmetryAxisX = state.camX + BigInt(Math.floor(state.viewW / 2));
+    state.symmetryAxisY = state.camY + BigInt(Math.floor(state.viewH / 2));
+    showToast(`Symmetry axis centered at (${state.symmetryAxisX}, ${state.symmetryAxisY})`);
+  }
+  state.symAxisPlaced = true;
+  scheduleRender();
+}
+
+function markLayerChunkDirty(layerId: string, cx: bigint, cy: bigint): void {
+  const byChunk = layerCanvasCache.get(layerId);
+  if (!byChunk) return;
+  const entry = byChunk.get(chunkKey(cx, cy));
+  if (entry) entry.dirty = true;
+}
+
+function invalidateLayerCache(layerId?: string): void {
+  if (layerId) {
+    layerCanvasCache.delete(layerId);
+  } else {
+    layerCanvasCache.clear();
+  }
+}
+
+function rebuildLayerChunkCanvas(
+  layer: DraftLayerData,
+  cx: bigint,
+  cy: bigint
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; dirty: boolean } | null {
+  const key = chunkKey(cx, cy);
+  const chunk = layer.chunks.get(key);
+  let byLayer = layerCanvasCache.get(layer.id);
+  if (!byLayer) {
+    byLayer = new Map();
+    layerCanvasCache.set(layer.id, byLayer);
+  }
+  if (!chunk || chunk.pixels.size === 0) {
+    byLayer.delete(key);
+    return null;
+  }
+  let entry = byLayer.get(key);
+  if (!entry) {
+    const canvas = document.createElement('canvas');
+    canvas.width = CHUNK_SIZE;
+    canvas.height = CHUNK_SIZE;
+    const ctx = mustContext2D(canvas);
+    entry = { canvas, ctx, dirty: true };
+    byLayer.set(key, entry);
+  }
+  if (entry.dirty) {
+    const imgData = entry.ctx.createImageData(CHUNK_SIZE, CHUNK_SIZE);
+    const data = imgData.data;
+    for (const [idx, rgb] of chunk.pixels.entries()) {
+      const off = idx * 4;
+      data[off] = rgb.r;
+      data[off + 1] = rgb.g;
+      data[off + 2] = rgb.b;
+      data[off + 3] = 255;
+    }
+    entry.ctx.putImageData(imgData, 0, 0);
+    entry.dirty = false;
+  }
+  return entry;
+}
+
+function readCompositeRGB(wx: bigint, wy: bigint): RGB {
+  let color = readPixelFromChunk(wx, wy);
+  for (const layer of draftLayers) {
+    if (!layer.visible || layer.opacity <= 0) continue;
+    const lp = getLayerPixel(layer, wx, wy);
+    if (!lp) continue;
+    if (layer.opacity >= 0.999) {
+      color = lp;
+    } else {
+      const a = layer.opacity;
+      color = {
+        r: Math.round(color.r * (1 - a) + lp.r * a),
+        g: Math.round(color.g * (1 - a) + lp.g * a),
+        b: Math.round(color.b * (1 - a) + lp.b * a),
+      };
+    }
+  }
+  return color;
+}
+
+function openStudioIDB(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('pixelparty-studio', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('state')) {
+          req.result.createObjectStore('state');
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function saveLayersDebounced(): void {
+  if (idbSaveTimer !== null) clearTimeout(idbSaveTimer);
+  idbSaveTimer = setTimeout(async () => {
+    idbSaveTimer = null;
+    const db = await openStudioIDB();
+    if (!db) return;
+    try {
+      const tx = db.transaction('state', 'readwrite');
+      tx.objectStore('state').put(serializeLayers(draftLayers), 'draftLayers');
+    } catch {
+      // Ignore IDB quota failures
+    } finally {
+      db.close();
+    }
+  }, 500);
+}
+
+async function loadLayersFromIDB(): Promise<void> {
+  const db = await openStudioIDB();
+  if (!db) return;
+  try {
+    const raw = await new Promise<unknown>((resolve) => {
+      const tx = db.transaction('state', 'readonly');
+      const req = tx.objectStore('state').get('draftLayers');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    });
+    const loaded = deserializeLayers(raw);
+    if (loaded.length > 0) {
+      draftLayers = loaded;
+      layerSeq = loaded.length + 1;
+      invalidateLayerCache();
+      renderLayersUI();
+      scheduleRender();
+    }
+  } catch {
+    // Ignore IDB read errors
+  } finally {
+    db.close();
+  }
+}
+
 function captureSelectionPixels(sel: SelectionRect): ClipboardBuffer {
+  const active = getActiveDraftLayer();
+  if (active) {
+    const rgba = new Uint8ClampedArray(sel.w * sel.h * 4);
+    rgba.fill(255);
+    for (let y = 0; y < sel.h; y++) {
+      const wy = sel.y + BigInt(y);
+      for (let x = 0; x < sel.w; x++) {
+        const p = getLayerPixel(active, sel.x + BigInt(x), wy);
+        if (!p) continue;
+        const off = (y * sel.w + x) * 4;
+        rgba[off] = p.r;
+        rgba[off + 1] = p.g;
+        rgba[off + 2] = p.b;
+        rgba[off + 3] = 255;
+      }
+    }
+    return { w: sel.w, h: sel.h, rgba };
+  }
+
   const rgba = new Uint8ClampedArray(sel.w * sel.h * 4);
   rgba.fill(255);
 
@@ -918,6 +1398,39 @@ function renderAll(): void {
     }
   }
 
+  // Reference image trace overlay (below draft layers so lines sit crisply on top)
+  if (refImage && refImage.visible && refImage.opacity > 0) {
+    const rx = Number(refImage.x - state.camX) * z;
+    const ry = Number(refImage.y - state.camY) * z;
+    const rw = refImage.w * z;
+    const rh = refImage.h * z;
+    if (rx + rw >= 0 && ry + rh >= 0 && rx < w && ry < h) {
+      pixelCtx.save();
+      pixelCtx.globalAlpha = refImage.opacity;
+      pixelCtx.imageSmoothingEnabled = false;
+      pixelCtx.drawImage(refImage.img, rx, ry, rw, rh);
+      pixelCtx.restore();
+    }
+  }
+
+  // Client-side draft layers composited bottom-to-top
+  for (const layer of draftLayers) {
+    if (!layer.visible || layer.opacity <= 0) continue;
+    pixelCtx.save();
+    pixelCtx.globalAlpha = layer.opacity;
+    pixelCtx.imageSmoothingEnabled = false;
+    for (let cy = minCY; cy <= maxCY; cy++) {
+      for (let cx = minCX; cx <= maxCX; cx++) {
+        const entry = rebuildLayerChunkCanvas(layer, cx, cy);
+        if (!entry) continue;
+        const dx = Number(chunkOrigin(cx) - state.camX) * z;
+        const dy = Number(chunkOrigin(cy) - state.camY) * z;
+        pixelCtx.drawImage(entry.canvas, dx, dy, CHUNK_SIZE * z, CHUNK_SIZE * z);
+      }
+    }
+    pixelCtx.restore();
+  }
+
   if (optGrid.checked && z >= 4) {
     pixelCtx.strokeStyle = 'rgba(128, 128, 128, 0.16)';
     pixelCtx.lineWidth = 1;
@@ -935,7 +1448,49 @@ function renderAll(): void {
     pixelCtx.stroke();
   }
 
+  if (state.tileGridSize > 0 && z >= 2) {
+    const tileN = BigInt(state.tileGridSize);
+    const anchorX = ownedClaim ? ownedClaim.minX : 0n;
+    const anchorY = ownedClaim ? ownedClaim.minY : 0n;
+    const offX = modPos(state.camX - anchorX, tileN);
+    const offY = modPos(state.camY - anchorY, tileN);
+    const firstWX = offX === 0 ? 0 : state.tileGridSize - offX;
+    const firstWY = offY === 0 ? 0 : state.tileGridSize - offY;
+
+    pixelCtx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+    pixelCtx.lineWidth = 1;
+    pixelCtx.beginPath();
+    for (let px = firstWX * z; px <= w; px += state.tileGridSize * z) {
+      const gx = px + 0.5;
+      pixelCtx.moveTo(gx, 0);
+      pixelCtx.lineTo(gx, h);
+    }
+    for (let py = firstWY * z; py <= h; py += state.tileGridSize * z) {
+      const gy = py + 0.5;
+      pixelCtx.moveTo(0, gy);
+      pixelCtx.lineTo(w, gy);
+    }
+    pixelCtx.stroke();
+  }
+
+  if (state.minimapVisible) {
+    renderMinimap();
+  }
+
   renderOverlay();
+}
+
+function renderMinimap(): void {
+  const mw = Math.max(40, Math.min(180, state.viewW));
+  const mh = Math.max(30, Math.min(135, state.viewH));
+  if (minimapCanvas.width !== mw || minimapCanvas.height !== mh) {
+    minimapCanvas.width = mw;
+    minimapCanvas.height = mh;
+  }
+  minimapCtx.fillStyle = '#ffffff';
+  minimapCtx.fillRect(0, 0, mw, mh);
+  minimapCtx.imageSmoothingEnabled = false;
+  minimapCtx.drawImage(pixelCanvas, 0, 0, pixelCanvas.width, pixelCanvas.height, 0, 0, mw, mh);
 }
 
 function worldToScreenRect(wx: bigint, wy: bigint): { x: number; y: number; size: number } {
@@ -1116,27 +1671,108 @@ function renderOverlay(): void {
     }
   }
 
+  if (state.symmetryMode !== 'off') {
+    const [ax, ay] = effectiveSymAxis();
+    const sx = Number(ax - state.camX) * z + z / 2;
+    const sy = Number(ay - state.camY) * z + z / 2;
+    const activeSym = symDragKind || hoverSymKind;
+    overlayCtx.save();
+
+    if ((state.symmetryMode === 'h' || state.symmetryMode === 'quad') && sx >= -12 && sx <= w + 12) {
+      const litX = activeSym === 'sym-x' || activeSym === 'sym-xy';
+      overlayCtx.lineWidth = litX ? 2.5 : 1.5;
+      overlayCtx.setLineDash([6, 4]);
+      overlayCtx.strokeStyle = litX ? '#f472b6' : 'rgba(236, 72, 153, 0.85)';
+      overlayCtx.beginPath();
+      overlayCtx.moveTo(sx, 0);
+      overlayCtx.lineTo(sx, h);
+      overlayCtx.stroke();
+
+      overlayCtx.setLineDash([]);
+      overlayCtx.fillStyle = litX ? '#f472b6' : '#ec4899';
+      overlayCtx.strokeStyle = '#ffffff';
+      overlayCtx.lineWidth = 1.5;
+      const hx = Math.max(8, Math.min(w - 8, sx));
+      overlayCtx.beginPath();
+      overlayCtx.arc(hx, 18, 5, 0, Math.PI * 2);
+      overlayCtx.fill();
+      overlayCtx.stroke();
+    }
+
+    if ((state.symmetryMode === 'v' || state.symmetryMode === 'quad') && sy >= -12 && sy <= h + 12) {
+      const litY = activeSym === 'sym-y' || activeSym === 'sym-xy';
+      overlayCtx.lineWidth = litY ? 2.5 : 1.5;
+      overlayCtx.setLineDash([6, 4]);
+      overlayCtx.strokeStyle = litY ? '#f472b6' : 'rgba(236, 72, 153, 0.85)';
+      overlayCtx.beginPath();
+      overlayCtx.moveTo(0, sy);
+      overlayCtx.lineTo(w, sy);
+      overlayCtx.stroke();
+
+      overlayCtx.setLineDash([]);
+      overlayCtx.fillStyle = litY ? '#f472b6' : '#ec4899';
+      overlayCtx.strokeStyle = '#ffffff';
+      overlayCtx.lineWidth = 1.5;
+      const hy = Math.max(8, Math.min(h - 8, sy));
+      overlayCtx.beginPath();
+      overlayCtx.arc(18, hy, 5, 0, Math.PI * 2);
+      overlayCtx.fill();
+      overlayCtx.stroke();
+    }
+
+    if (state.symmetryMode === 'quad' && sx >= -8 && sx <= w + 8 && sy >= -8 && sy <= h + 8) {
+      overlayCtx.setLineDash([]);
+      overlayCtx.fillStyle = activeSym === 'sym-xy' ? '#f472b6' : '#ec4899';
+      overlayCtx.strokeStyle = '#ffffff';
+      overlayCtx.lineWidth = 1.5;
+      overlayCtx.beginPath();
+      overlayCtx.arc(sx, sy, 5.5, 0, Math.PI * 2);
+      overlayCtx.fill();
+      overlayCtx.stroke();
+    }
+    overlayCtx.restore();
+  }
+
   if (state.dragging && state.dragMode === 'shape') {
     const toolId = activeShapeToolId();
     if (toolId !== 0) {
       const [ex, ey] = getConstrainedEnd();
       try {
-        const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
-        let blocked = false;
-        for (const [px, py] of pts) {
-          if (findBlockingClaimForPoint(visibleClaims, px, py, effectiveClaimUser())) {
-            blocked = true;
-            break;
+        const basePts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
+        const [ax, ay] = effectiveSymAxis();
+        const expanded: PointTuple[] = [];
+        const seen = new Set<string>();
+        for (const [bx, by] of basePts) {
+          for (const [mx, my] of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+            const k = `${mx},${my}`;
+            if (seen.has(k)) continue;
+            seen.add(k);
+            expanded.push([mx, my]);
           }
         }
-        overlayCtx.fillStyle = blocked
-          ? 'rgba(239, 68, 68, 0.72)'
-          : `rgba(${state.rgb.r}, ${state.rgb.g}, ${state.rgb.b}, 0.72)`;
-        for (const [px, py] of pts) {
+        const checkClaims = activeLayerId === 'live';
+        let blocked = false;
+        if (checkClaims) {
+          for (const [px, py] of expanded) {
+            if (findBlockingClaimForPoint(visibleClaims, px, py, effectiveClaimUser())) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        for (const [px, py] of expanded) {
           const sx = Number(px - state.camX) * z;
           const sy = Number(py - state.camY) * z;
           if (sx + z < 0 || sy + z < 0 || sx >= w || sy >= h) continue;
-          overlayCtx.fillRect(sx, sy, z, z);
+          if (blocked) {
+            overlayCtx.fillStyle = 'rgba(239, 68, 68, 0.72)';
+            overlayCtx.fillRect(sx, sy, z, z);
+          } else {
+            const col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
+            if (!col) continue;
+            overlayCtx.fillStyle = `rgba(${col.r}, ${col.g}, ${col.b}, 0.78)`;
+            overlayCtx.fillRect(sx, sy, z, z);
+          }
         }
       } catch {
         // Ignore oversized ghost preview
@@ -1193,13 +1829,21 @@ function renderOverlay(): void {
         `${state.selection.w}×${state.selection.h}`
       );
     }
-    if (!state.dragging && (state.tool === 'pencil' || state.tool === 'eraser')) {
-      const pts = brushDisk(state.hoverWX, state.hoverWY, state.brushSize);
-      overlayCtx.strokeStyle = state.tool === 'eraser' ? 'rgba(239,68,68,0.85)' : 'rgba(56,189,248,0.85)';
+    if (!state.dragging && (state.tool === 'pencil' || state.tool === 'eraser' || state.tool === 'shade' || state.tool === 'fill')) {
+      const hoverPts = state.tool === 'fill' ? ([[state.hoverWX, state.hoverWY]] as const) : brushDisk(state.hoverWX, state.hoverWY, state.brushSize);
+      const [ax, ay] = effectiveSymAxis();
+      overlayCtx.strokeStyle =
+        state.tool === 'eraser'
+          ? 'rgba(239,68,68,0.85)'
+          : state.tool === 'shade'
+            ? 'rgba(245,158,11,0.9)'
+            : 'rgba(56,189,248,0.85)';
       overlayCtx.lineWidth = 1;
-      for (const [px, py] of pts) {
-        const r = worldToScreenRect(px, py);
-        overlayCtx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(1, z - 1), Math.max(1, z - 1));
+      for (const [bx, by] of hoverPts) {
+        for (const [px, py] of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+          const r = worldToScreenRect(px, py);
+          overlayCtx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(1, z - 1), Math.max(1, z - 1));
+        }
       }
     }
   }
@@ -1473,7 +2117,40 @@ function connectWS(): void {
         break;
 
       case OP.ERROR:
-        if ('message' in msg) showToast(msg.message);
+        if ('message' in msg) {
+          if (/rate limit/i.test(msg.message)) {
+            const drawingBlocked = /drawing rate limit/i.test(msg.message);
+            showRateLimitNotice(
+              drawingBlocked
+                ? 'Drawing too fast — rate limit reached. Release the button and pause a moment before drawing again.'
+                : msg.message
+            );
+            if (drawingBlocked) {
+              pendingStroke = null;
+              customBatchPixels.clear();
+              cancelLiveCommit();
+              if (state.dragging && (state.dragMode === 'draw' || state.dragMode === 'shape')) {
+                rateLimitedUntilRelease = true;
+                editHistory.commit();
+                updateClipboardUI();
+                if (state.activePointerId !== null) {
+                  try {
+                    pixelCanvas.releasePointerCapture(state.activePointerId);
+                  } catch {
+                    // Ignore
+                  }
+                }
+                state.dragging = false;
+                state.dragMode = '';
+                state.activePointerId = null;
+                updateCanvasCursor();
+                scheduleRender();
+              }
+            }
+          } else {
+            showToast(msg.message);
+          }
+        }
         break;
     }
   });
@@ -1514,7 +2191,239 @@ function scheduleViewportSync(): void {
   }, 65);
 }
 
-// --- Batching & Drawing ---
+// --- Batching, Layers Commit, Undo/Redo & Drawing ---
+let customBatchPixels = new Map<string, WorldPixel>();
+let customBatchScheduled = false;
+
+function scheduleCustomBatchFlush(): void {
+  if (customBatchScheduled) return;
+  customBatchScheduled = true;
+  requestAnimationFrame(() => {
+    customBatchScheduled = false;
+    flushCustomBatch();
+  });
+}
+
+function flushCustomBatch(): void {
+  if (customBatchPixels.size === 0) return;
+  const list = Array.from(customBatchPixels.values());
+  customBatchPixels.clear();
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (viewportSendTimer !== null) {
+    sendViewportNow();
+  }
+  const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
+  const res = batchWorldPixels(list, bounds);
+  for (const b of res.batches) {
+    ws.send(encodePixelBatch(b.baseX, b.baseY, b.pixels));
+  }
+}
+
+function cancelLiveCommit(): void {
+  if (liveCommitCancelFn) {
+    liveCommitCancelFn();
+    liveCommitCancelFn = null;
+  }
+}
+
+function showRateLimitNotice(message: string): void {
+  rateLimitText.textContent = message;
+  rateLimitBanner.hidden = false;
+  a11yStatus.textContent = message;
+  if (rateLimitBannerTimer !== null) clearTimeout(rateLimitBannerTimer);
+  rateLimitBannerTimer = setTimeout(() => {
+    rateLimitBanner.hidden = true;
+  }, 5500);
+}
+
+btnRateLimitDismiss.addEventListener('click', () => {
+  rateLimitBanner.hidden = true;
+  if (rateLimitBannerTimer !== null) {
+    clearTimeout(rateLimitBannerTimer);
+    rateLimitBannerTimer = null;
+  }
+});
+
+function paceBatchesToLive(
+  pixels: readonly WorldPixel[],
+  label: string,
+  historyTarget: 'live' | null,
+  onComplete?: (sentPixels: number, skipped: number) => void
+): void {
+  cancelLiveCommit();
+  if (!canGuestWrite()) {
+    showToast('Sign in with Twitch to draw');
+    return;
+  }
+  if (viewportSendTimer !== null) {
+    sendViewportNow();
+  }
+  const sb = activeStarterBounds();
+  const claimUser = effectiveClaimUser();
+  const allowed: WorldPixel[] = [];
+  let skipped = 0;
+
+  for (const p of pixels) {
+    if (sb && !pointInBounds(p.x, p.y, sb)) {
+      skipped++;
+      continue;
+    }
+    if (findBlockingClaimForPoint(visibleClaims, p.x, p.y, claimUser)) {
+      skipped++;
+      continue;
+    }
+    allowed.push(p);
+  }
+
+  if (allowed.length === 0) {
+    showToast(skipped > 0 ? 'All pixels are blocked by claims or starter bounds' : 'Nothing to send');
+    onComplete?.(0, skipped);
+    return;
+  }
+
+  const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
+  const res = batchWorldPixels(allowed, bounds);
+  skipped += res.clippedPixels;
+
+  const MAX_HISTORY_DIFFS = 262_144;
+  const collectedDiffs: PixelDiff[] = [];
+
+  const applyOneBatch = (bIdx: number): void => {
+    const b = res.batches[bIdx];
+    for (const d of b.pixels) {
+      const px = b.baseX + BigInt(d.dx);
+      const py = b.baseY + BigInt(d.dy);
+      const after: RGB = { r: d.r, g: d.g, b: d.b };
+      if (historyTarget === 'live' && collectedDiffs.length < MAX_HISTORY_DIFFS) {
+        const before = readPixelFromChunk(px, py);
+        if (before.r !== after.r || before.g !== after.g || before.b !== after.b) {
+          collectedDiffs.push({ x: px, y: py, before, after });
+        }
+      }
+      setPixelInChunk(px, py, after.r, after.g, after.b);
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(encodePixelBatch(b.baseX, b.baseY, b.pixels));
+    }
+  };
+
+  if (res.batches.length <= 6) {
+    for (let i = 0; i < res.batches.length; i++) {
+      applyOneBatch(i);
+    }
+    if (historyTarget === 'live' && collectedDiffs.length > 0) {
+      editHistory.push({ target: 'live', label, diffs: collectedDiffs });
+      updateClipboardUI();
+    }
+    scheduleRender();
+    onComplete?.(res.totalPixels, skipped);
+    return;
+  }
+
+  // Paced queue for large commits/fills (collects full diffs across ticks for atomic Ctrl+Z).
+  let batchIdx = 0;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let finished = false;
+  layerCommitProgressRow.hidden = false;
+  layerCommitStatus.textContent = `${label} 0/${res.batches.length}…`;
+
+  const finish = (cancelled: boolean): void => {
+    if (finished) return;
+    finished = true;
+    if (timerId !== null) clearTimeout(timerId);
+    liveCommitCancelFn = null;
+    layerCommitProgressRow.hidden = true;
+    layerCommitStatus.textContent = '';
+    if (historyTarget === 'live' && collectedDiffs.length > 0) {
+      editHistory.push({ target: 'live', label, diffs: collectedDiffs });
+      updateClipboardUI();
+    }
+    scheduleRender();
+    if (cancelled) {
+      showToast(`${label} cancelled`);
+    } else {
+      onComplete?.(res.totalPixels, skipped);
+    }
+  };
+
+  liveCommitCancelFn = () => finish(true);
+
+  const step = (): void => {
+    if (finished) return;
+    if (batchIdx >= res.batches.length) {
+      finish(false);
+      return;
+    }
+    applyOneBatch(batchIdx++);
+    layerCommitStatus.textContent = `${label} ${batchIdx}/${res.batches.length}…`;
+    scheduleRender();
+    timerId = setTimeout(step, 75);
+  };
+  step();
+}
+
+function applyHistoryEntry(entry: HistoryEntry, direction: 'undo' | 'redo'): void {
+  const applyAfter = direction === 'redo';
+  if (entry.target === 'live') {
+    if (!canGuestWrite()) {
+      showToast('Sign in with Twitch to undo/redo live pixels');
+      return;
+    }
+    const sb = activeStarterBounds();
+    const claimUser = effectiveClaimUser();
+    const liveOps: WorldPixel[] = [];
+    for (const d of entry.diffs) {
+      const col = applyAfter ? d.after : d.before;
+      if (!col) continue;
+      if (sb && !pointInBounds(d.x, d.y, sb)) continue;
+      if (findBlockingClaimForPoint(visibleClaims, d.x, d.y, claimUser)) continue;
+      liveOps.push({ x: d.x, y: d.y, r: col.r, g: col.g, b: col.b });
+    }
+    if (liveOps.length > 0) {
+      paceBatchesToLive(liveOps, direction === 'undo' ? 'Undo' : 'Redo', null);
+    }
+    return;
+  }
+
+  const layer = draftLayers.find((l) => l.id === entry.target);
+  if (!layer) {
+    showToast('Target layer no longer exists');
+    return;
+  }
+  for (const d of entry.diffs) {
+    const col = applyAfter ? d.after : d.before;
+    setLayerPixel(layer, d.x, d.y, col);
+    markLayerChunkDirty(layer.id, chunkOf(d.x), chunkOf(d.y));
+  }
+  saveLayersDebounced();
+  renderLayersUI();
+  scheduleRender();
+}
+
+function performUndo(): void {
+  cancelLiveCommit();
+  const entry = editHistory.undo();
+  if (!entry) {
+    showToast('Nothing to undo');
+    return;
+  }
+  applyHistoryEntry(entry, 'undo');
+  updateClipboardUI();
+  showToast(`Undid ${entry.label}`);
+}
+
+function performRedo(): void {
+  cancelLiveCommit();
+  const entry = editHistory.redo();
+  if (!entry) {
+    showToast('Nothing to redo');
+    return;
+  }
+  applyHistoryEntry(entry, 'redo');
+  updateClipboardUI();
+  showToast(`Redid ${entry.label}`);
+}
+
 function scheduleStrokeFlush(): void {
   if (flushFrameScheduled) return;
   flushFrameScheduled = true;
@@ -1582,27 +2491,118 @@ function findBlockingForPoints(pts: readonly PointTuple[]): Claim | null {
   return null;
 }
 
-function stampStrokeLocal(pts: readonly PointTuple[], size: number, color: RGB): boolean {
+function canEditLivePoints(pts: readonly PointTuple[]): boolean {
   if (!canGuestWrite()) {
     notifyGuestBlocked('Sign in with Twitch to draw');
     return false;
   }
-  const pixels = rasterizeStroke(pts, size);
   const sb = activeStarterBounds();
   if (sb) {
-    for (const [px, py] of pixels) {
+    for (const [px, py] of pts) {
       if (!pointInBounds(px, py, sb)) {
         notifyGuestBlocked('Sign in with Twitch to draw outside the starter area');
         return false;
       }
     }
   }
-  const blocker = findBlockingForPoints(pixels);
+  const blocker = findBlockingForPoints(pts);
   if (blocker) {
     notifyClaimBlocked(blocker.owner);
     return false;
   }
+  return true;
+}
+
+function shouldUseCustomStrokePath(): boolean {
+  return (
+    activeLayerId !== 'live' ||
+    state.ditherMode !== 'solid' ||
+    state.symmetryMode !== 'off' ||
+    (state.pixelPerfect && state.brushSize === 1 && state.tool === 'pencil')
+  );
+}
+
+function colorForToolAt(px: bigint, py: bigint, isEraser: boolean): RGB | null {
+  if (isEraser) {
+    return activeLayerId === 'live' ? { r: 255, g: 255, b: 255 } : null;
+  }
+  return ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
+}
+
+function applyBrushPointCustom(
+  cx: bigint,
+  cy: bigint,
+  isEraser: boolean,
+  layer: DraftLayerData | null
+): boolean {
+  const [ax, ay] = effectiveSymAxis();
+  const baseDisk = brushDisk(cx, cy, state.brushSize);
+  const targets: PointTuple[] = [];
+  for (const [bx, by] of baseDisk) {
+    for (const pt of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+      targets.push(pt);
+    }
+  }
+
+  if (layer) {
+    if (layer.locked) return false;
+    for (const [px, py] of targets) {
+      const k = `${px},${py}`;
+      if (!strokeOriginalPixels.has(k)) {
+        strokeOriginalPixels.set(k, getLayerPixel(layer, px, py));
+      }
+      const next = colorForToolAt(px, py, isEraser);
+      if (!isEraser && next === null) continue;
+      const before = getLayerPixel(layer, px, py);
+      setLayerPixel(layer, px, py, next);
+      markLayerChunkDirty(layer.id, chunkOf(px), chunkOf(py));
+      editHistory.record(px, py, before, next);
+    }
+    return true;
+  }
+
+  if (!canEditLivePoints(targets)) return false;
+  for (const [px, py] of targets) {
+    const k = `${px},${py}`;
+    if (!strokeOriginalPixels.has(k)) {
+      strokeOriginalPixels.set(k, readPixelFromChunk(px, py));
+    }
+    const next = colorForToolAt(px, py, isEraser);
+    if (next === null) continue;
+    const before = readPixelFromChunk(px, py);
+    setPixelInChunk(px, py, next.r, next.g, next.b);
+    editHistory.record(px, py, before, next);
+    customBatchPixels.set(k, { x: px, y: py, r: next.r, g: next.g, b: next.b });
+  }
+  return true;
+}
+
+function revertPixelPerfectCenter(cx: bigint, cy: bigint, layer: DraftLayerData | null): void {
+  const [ax, ay] = effectiveSymAxis();
+  for (const [px, py] of expandSymmetryPoints(cx, cy, state.symmetryMode, ax, ay)) {
+    const k = `${px},${py}`;
+    if (!strokeOriginalPixels.has(k)) continue;
+    const orig = strokeOriginalPixels.get(k) ?? null;
+    if (layer) {
+      const cur = getLayerPixel(layer, px, py);
+      setLayerPixel(layer, px, py, orig);
+      markLayerChunkDirty(layer.id, chunkOf(px), chunkOf(py));
+      editHistory.record(px, py, cur, orig);
+    } else if (orig) {
+      const cur = readPixelFromChunk(px, py);
+      setPixelInChunk(px, py, orig.r, orig.g, orig.b);
+      editHistory.record(px, py, cur, orig);
+      customBatchPixels.set(k, { x: px, y: py, r: orig.r, g: orig.g, b: orig.b });
+    }
+  }
+}
+
+function stampStrokeLocal(pts: readonly PointTuple[], size: number, color: RGB): boolean {
+  const pixels = rasterizeStroke(pts, size);
+  if (!canEditLivePoints(pixels)) return false;
   for (const [px, py] of pixels) {
+    const before = readPixelFromChunk(px, py);
+    editHistory.record(px, py, before, color);
     setPixelInChunk(px, py, color.r, color.g, color.b);
   }
   scheduleRender();
@@ -1611,13 +2611,73 @@ function stampStrokeLocal(pts: readonly PointTuple[], size: number, color: RGB):
 
 function beginBrushStroke(wx: bigint, wy: bigint, color: RGB): void {
   flushPendingStroke(false);
-  if (!stampStrokeLocal([[wx, wy]], state.brushSize, color)) return;
+  flushCustomBatch();
+  strokeOriginalPixels.clear();
+  activePixelPerfectTrail = [];
+
+  const layer = getActiveDraftLayer();
+  if (layer && layer.locked) {
+    showToast(`${layer.name} is locked`);
+    return;
+  }
+
+  editHistory.begin(layer ? layer.id : 'live', state.tool === 'eraser' ? 'Eraser' : 'Brush');
+
+  if (shouldUseCustomStrokePath()) {
+    const isEraser = state.tool === 'eraser';
+    if (!applyBrushPointCustom(wx, wy, isEraser, layer)) {
+      editHistory.abort();
+      return;
+    }
+    activePixelPerfectTrail.push([wx, wy]);
+    if (layer) saveLayersDebounced();
+    else scheduleCustomBatchFlush();
+    scheduleRender();
+    return;
+  }
+
+  if (!stampStrokeLocal([[wx, wy]], state.brushSize, color)) {
+    editHistory.abort();
+    return;
+  }
   pendingStroke = { size: state.brushSize, r: color.r, g: color.g, b: color.b, pts: [[wx, wy]] };
   scheduleStrokeFlush();
 }
 
 function extendBrushStroke(x0: bigint, y0: bigint, x1: bigint, y1: bigint, color: RGB): void {
   if (x0 === x1 && y0 === y1) return;
+
+  const layer = getActiveDraftLayer();
+  if (layer && layer.locked) return;
+
+  if (shouldUseCustomStrokePath()) {
+    const isEraser = state.tool === 'eraser';
+    const ppEnabled = state.pixelPerfect && state.brushSize === 1 && !isEraser;
+    const linePts = rasterizeLine(x0, y0, x1, y1);
+    for (let i = 1; i < linePts.length; i++) {
+      const pt = linePts[i];
+      if (ppEnabled && activePixelPerfectTrail.length >= 2) {
+        const prev2 = activePixelPerfectTrail[activePixelPerfectTrail.length - 2];
+        const prev1 = activePixelPerfectTrail[activePixelPerfectTrail.length - 1];
+        if (isPixelPerfectCorner(prev2, prev1, pt)) {
+          revertPixelPerfectCenter(prev1[0], prev1[1], layer);
+          activePixelPerfectTrail.pop();
+        }
+      }
+      if (!applyBrushPointCustom(pt[0], pt[1], isEraser, layer)) {
+        break;
+      }
+      activePixelPerfectTrail.push(pt);
+    }
+    if (layer) {
+      saveLayersDebounced();
+    } else {
+      scheduleCustomBatchFlush();
+    }
+    scheduleRender();
+    return;
+  }
+
   if (!stampStrokeLocal([[x0, y0], [x1, y1]], state.brushSize, color)) {
     flushPendingStroke(false);
     return;
@@ -1639,6 +2699,168 @@ function extendBrushStroke(x0: bigint, y0: bigint, x1: bigint, y1: bigint, color
   } else {
     scheduleStrokeFlush();
   }
+}
+
+function applyShadeSegment(x0: bigint, y0: bigint, x1: bigint, y1: bigint): void {
+  const layer = getActiveDraftLayer();
+  if (layer && layer.locked) return;
+  const darken = state.shiftHeld ? !state.shadeDarken : state.shadeDarken;
+  const mode = darken ? 'darken' : 'lighten';
+  const [ax, ay] = effectiveSymAxis();
+  const pts = rasterizeStroke([[x0, y0], [x1, y1]], state.brushSize);
+
+  const liveCheck: PointTuple[] = [];
+  const expanded: PointTuple[] = [];
+  for (const [bx, by] of pts) {
+    for (const pt of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+      const k = `${pt[0]},${pt[1]}`;
+      if (shadedThisStroke.has(k)) continue;
+      shadedThisStroke.add(k);
+      expanded.push(pt);
+      if (!layer) liveCheck.push(pt);
+    }
+  }
+  if (expanded.length === 0) return;
+  if (!layer && !canEditLivePoints(liveCheck)) return;
+
+  for (const [px, py] of expanded) {
+    if (layer) {
+      const cur = getLayerPixel(layer, px, py);
+      if (!cur) continue;
+      const next = shadeColor(cur, mode, state.shadeHueShift);
+      setLayerPixel(layer, px, py, next);
+      markLayerChunkDirty(layer.id, chunkOf(px), chunkOf(py));
+      editHistory.record(px, py, cur, next);
+    } else {
+      const cur = readPixelFromChunk(px, py);
+      const next = shadeColor(cur, mode, state.shadeHueShift);
+      setPixelInChunk(px, py, next.r, next.g, next.b);
+      editHistory.record(px, py, cur, next);
+      customBatchPixels.set(`${px},${py}`, { x: px, y: py, r: next.r, g: next.g, b: next.b });
+    }
+  }
+  if (layer) saveLayersDebounced();
+  else scheduleCustomBatchFlush();
+  scheduleRender();
+}
+
+function resolveFillBounds(
+  wx: bigint,
+  wy: bigint
+): { bounds: WorldBounds; source: 'selection' | 'claim' | 'viewport' } {
+  if (state.selection) {
+    const sx1 = state.selection.x + BigInt(state.selection.w - 1);
+    const sy1 = state.selection.y + BigInt(state.selection.h - 1);
+    if (wx >= state.selection.x && wx <= sx1 && wy >= state.selection.y && wy <= sy1) {
+      return {
+        bounds: { minX: state.selection.x, maxX: sx1, minY: state.selection.y, maxY: sy1 },
+        source: 'selection',
+      };
+    }
+  }
+  const user = effectiveClaimUser();
+  for (const cl of visibleClaims) {
+    if (wx >= cl.minX && wx <= cl.maxX && wy >= cl.minY && wy <= cl.maxY) {
+      const role = claimRoleForUser(cl, user);
+      if (role === 'owner' || role === 'admin' || role === 'editor' || (cl.publicEdit && user)) {
+        return {
+          bounds: { minX: cl.minX, maxX: cl.maxX, minY: cl.minY, maxY: cl.maxY },
+          source: 'claim',
+        };
+      }
+    }
+  }
+  return {
+    bounds: {
+      minX: state.camX,
+      maxX: state.camX + BigInt(state.viewW - 1),
+      minY: state.camY,
+      maxY: state.camY + BigInt(state.viewH - 1),
+    },
+    source: 'viewport',
+  };
+}
+
+function performBucketFill(wx: bigint, wy: bigint): void {
+  const layer = getActiveDraftLayer();
+  if (layer && layer.locked) {
+    showToast(`${layer.name} is locked`);
+    return;
+  }
+  if (!layer && !canGuestWrite()) {
+    notifyGuestBlocked('Sign in with Twitch to draw');
+    return;
+  }
+
+  const [ax, ay] = effectiveSymAxis();
+  const seeds = expandSymmetryPoints(wx, wy, state.symmetryMode, ax, ay);
+  const allPoints: PointTuple[] = [];
+  const seen = new Set<string>();
+
+  for (const [sx, sy] of seeds) {
+    const { bounds, source } = resolveFillBounds(sx, sy);
+    const maxPixels = source === 'selection' ? 65_536 : MAX_FLOOD_FILL_PIXELS;
+    const target = layer ? getLayerPixel(layer, sx, sy) : readPixelFromChunk(sx, sy);
+    if (state.ditherMode === 'solid' && colorsEqual(target, state.rgb)) {
+      continue;
+    }
+    const res = floodFillBounded(
+      sx,
+      sy,
+      bounds,
+      (x, y) => (layer ? getLayerPixel(layer, x, y) : readPixelFromChunk(x, y)),
+      (c) => colorsEqual(c, target),
+      maxPixels
+    );
+    if (res.exceededLimit) {
+      showToast(`Fill aborted: area exceeds ${maxPixels.toLocaleString()} px limit — close the outline or use a Selection`);
+      return;
+    }
+    if (source === 'viewport' && res.touchedBounds) {
+      showToast('Fill aborted: unbounded open area — close the outline or draw a Selection first');
+      return;
+    }
+    for (const pt of res.points) {
+      const k = `${pt[0]},${pt[1]}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      allPoints.push(pt);
+    }
+  }
+
+  if (allPoints.length === 0) return;
+
+  const ops: WorldPixel[] = [];
+  for (const [px, py] of allPoints) {
+    const col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
+    if (!col) continue;
+    ops.push({ x: px, y: py, r: col.r, g: col.g, b: col.b });
+  }
+  if (ops.length === 0) return;
+
+  if (layer) {
+    editHistory.begin(layer.id, 'Bucket Fill');
+    for (const op of ops) {
+      const before = getLayerPixel(layer, op.x, op.y);
+      const after: RGB = { r: op.r, g: op.g, b: op.b };
+      if (colorsEqual(before, after)) continue;
+      setLayerPixel(layer, op.x, op.y, after);
+      markLayerChunkDirty(layer.id, chunkOf(op.x), chunkOf(op.y));
+      editHistory.record(op.x, op.y, before, after);
+    }
+    editHistory.commit();
+    updateClipboardUI();
+    saveLayersDebounced();
+    renderLayersUI();
+    scheduleRender();
+    return;
+  }
+
+  paceBatchesToLive(ops, 'Bucket Fill', 'live', (sent, skipped) => {
+    if (skipped > 0) {
+      showToast(`Filled ${sent} px (${skipped} blocked/clipped)`);
+    }
+  });
 }
 
 function activeShapeToolId(): ToolId | 0 {
@@ -1708,6 +2930,27 @@ let pendingTouchDraw: {
   committed: boolean;
 } | null = null;
 
+function hitTestSymmetryAxis(clientX: number, clientY: number, isTouch: boolean): SymAxisHit {
+  if (state.symmetryMode === 'off' || state.spaceHeld || movingRefImage) return '';
+  const rect = pixelCanvas.getBoundingClientRect();
+  const scaleX = pixelCanvas.width / Math.max(1, rect.width);
+  const scaleY = pixelCanvas.height / Math.max(1, rect.height);
+  const cx = (clientX - rect.left) * scaleX;
+  const cy = (clientY - rect.top) * scaleY;
+  const z = currentZoom();
+  const [ax, ay] = effectiveSymAxis();
+  const sx = Number(ax - state.camX) * z + z / 2;
+  const sy = Number(ay - state.camY) * z + z / 2;
+  const tol = isTouch ? 18 : 10;
+
+  const hitX = (state.symmetryMode === 'h' || state.symmetryMode === 'quad') && Math.abs(cx - sx) <= tol;
+  const hitY = (state.symmetryMode === 'v' || state.symmetryMode === 'quad') && Math.abs(cy - sy) <= tol;
+  if (hitX && hitY) return 'sym-xy';
+  if (hitX) return 'sym-x';
+  if (hitY) return 'sym-y';
+  return '';
+}
+
 function captureCanvasPointer(pointerId: number): void {
   try {
     pixelCanvas.setPointerCapture(pointerId);
@@ -1719,6 +2962,7 @@ function captureCanvasPointer(pointerId: number): void {
 pixelCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 pixelCanvas.addEventListener('pointerdown', (e) => {
+  rateLimitedUntilRelease = false;
   if (e.pointerType === 'touch') {
     activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
     captureCanvasPointer(e.pointerId);
@@ -1732,6 +2976,8 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
             // Ignore
           }
         }
+        editHistory.commit();
+        updateClipboardUI();
         state.dragging = false;
         state.dragMode = '';
         state.activePointerId = null;
@@ -1775,8 +3021,34 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
 
   if (e.button !== 0) return;
 
+  const symHit = hitTestSymmetryAxis(e.clientX, e.clientY, e.pointerType === 'touch');
+  if (symHit) {
+    state.activePointerId = e.pointerId;
+    captureCanvasPointer(e.pointerId);
+    state.dragging = true;
+    state.dragMode = 'move-sym';
+    symDragKind = symHit;
+    state.symAxisPlaced = true;
+    updateCanvasCursor();
+    scheduleRender();
+    return;
+  }
+
+  if (movingRefImage && refImage) {
+    state.activePointerId = e.pointerId;
+    captureCanvasPointer(e.pointerId);
+    state.dragging = true;
+    state.dragMode = 'move-ref';
+    refDragStartWX = wx;
+    refDragStartWY = wy;
+    refOrigX = refImage.x;
+    refOrigY = refImage.y;
+    updateCanvasCursor();
+    return;
+  }
+
   if (e.altKey || state.tool === 'eyedropper') {
-    const picked = readPixelFromChunk(wx, wy);
+    const picked = readCompositeRGB(wx, wy);
     const hex = rgbToHex(picked.r, picked.g, picked.b);
     setColor(hex);
     showToast(`Picked ${hex}`);
@@ -1797,6 +3069,11 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
     return;
   }
 
+  if (state.tool === 'fill') {
+    performBucketFill(wx, wy);
+    return;
+  }
+
   state.activePointerId = e.pointerId;
   captureCanvasPointer(e.pointerId);
   state.dragging = true;
@@ -1811,7 +3088,6 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
     state.dragMode = 'draw';
     const col: RGB = state.tool === 'eraser' ? { r: 255, g: 255, b: 255 } : state.rgb;
     if (e.pointerType === 'touch') {
-      // Defer 1-finger touch pixel placement briefly so a 2nd finger for pinch-zoom paints nothing.
       pendingTouchDraw = {
         pointerId: e.pointerId,
         startX: e.clientX,
@@ -1824,6 +3100,16 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
     } else {
       beginBrushStroke(wx, wy, col);
     }
+  } else if (state.tool === 'shade') {
+    state.dragMode = 'draw';
+    shadedThisStroke.clear();
+    const layer = getActiveDraftLayer();
+    if (layer && layer.locked) {
+      showToast(`${layer.name} is locked`);
+      return;
+    }
+    editHistory.begin(layer ? layer.id : 'live', 'Shade');
+    applyShadeSegment(wx, wy, wx, wy);
   } else if (state.tool === 'select') {
     state.dragMode = 'select';
     state.hadSelectionBeforeDrag = state.selection !== null;
@@ -1876,10 +3162,38 @@ pixelCanvas.addEventListener('pointermove', (e) => {
   updateTelemetry();
   sendCursorPosition(wx, wy);
 
+  if (rateLimitedUntilRelease) {
+    return;
+  }
+
   if (!state.dragging || e.pointerId !== state.activePointerId) {
-    if (state.tool === 'pencil' || state.tool === 'eraser' || state.tool === 'paste') {
+    const nextHoverSym = e.pointerType === 'touch' ? '' : hitTestSymmetryAxis(e.clientX, e.clientY, false);
+    if (nextHoverSym !== hoverSymKind) {
+      hoverSymKind = nextHoverSym;
+      updateCanvasCursor();
       scheduleRender();
     }
+    if (state.tool === 'pencil' || state.tool === 'eraser' || state.tool === 'shade' || state.tool === 'fill' || state.tool === 'paste') {
+      scheduleRender();
+    }
+    return;
+  }
+
+  if (state.dragMode === 'move-sym') {
+    if (symDragKind === 'sym-x' || symDragKind === 'sym-xy') {
+      state.symmetryAxisX = wx;
+    }
+    if (symDragKind === 'sym-y' || symDragKind === 'sym-xy') {
+      state.symmetryAxisY = wy;
+    }
+    scheduleRender();
+    return;
+  }
+
+  if (state.dragMode === 'move-ref' && refImage) {
+    refImage.x = clampWorld(refOrigX + (wx - refDragStartWX));
+    refImage.y = clampWorld(refOrigY + (wy - refDragStartWY));
+    scheduleRender();
     return;
   }
 
@@ -1904,6 +3218,12 @@ pixelCanvas.addEventListener('pointermove', (e) => {
   }
 
   if (state.dragMode === 'draw') {
+    if (state.tool === 'shade') {
+      applyShadeSegment(state.lastDrawWX, state.lastDrawWY, wx, wy);
+      state.lastDrawWX = wx;
+      state.lastDrawWY = wy;
+      return;
+    }
     if (pendingTouchDraw && pendingTouchDraw.pointerId === e.pointerId && !pendingTouchDraw.committed) {
       if (Math.hypot(e.clientX - pendingTouchDraw.startX, e.clientY - pendingTouchDraw.startY) < 4) {
         return;
@@ -1944,6 +3264,7 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
     if (pendingTouchDraw && pendingTouchDraw.pointerId === e.pointerId) {
       pendingTouchDraw = null;
     }
+    rateLimitedUntilRelease = false;
     return;
   }
   try {
@@ -1951,13 +3272,36 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
   } catch {
     // Ignore if already released
   }
+  rateLimitedUntilRelease = false;
   const mode = state.dragMode;
   state.dragging = false;
   state.dragMode = '';
   state.activePointerId = null;
+
+  if (mode === 'move-sym') {
+    symDragKind = '';
+    updateCanvasCursor();
+    showToast(`Mirror axis set to (${state.symmetryAxisX}, ${state.symmetryAxisY})`);
+    scheduleRender();
+    return;
+  }
+
   updateCanvasCursor();
 
+  if (mode === 'move-ref') {
+    scheduleRender();
+    return;
+  }
+
   if (mode === 'draw') {
+    if (state.tool === 'shade') {
+      shadedThisStroke.clear();
+      flushCustomBatch();
+      editHistory.commit();
+      renderLayersUI();
+      updateClipboardUI();
+      return;
+    }
     if (pendingTouchDraw && pendingTouchDraw.pointerId === e.pointerId) {
       const pending = pendingTouchDraw;
       pendingTouchDraw = null;
@@ -1966,6 +3310,10 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
       }
     }
     flushPendingStroke(false);
+    flushCustomBatch();
+    editHistory.commit();
+    renderLayersUI();
+    updateClipboardUI();
     return;
   }
 
@@ -1986,36 +3334,66 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
     const toolId = activeShapeToolId();
     const [ex, ey] = getConstrainedEnd();
     if (toolId !== 0 && !cancelled) {
-      if (!canGuestWrite()) {
-        notifyGuestBlocked('Sign in with Twitch to draw');
+      const layer = getActiveDraftLayer();
+      if (layer && layer.locked) {
+        showToast(`${layer.name} is locked`);
         scheduleRender();
         return;
       }
       try {
-        const pts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
-        const sb = activeStarterBounds();
-        if (sb) {
-          for (const [px, py] of pts) {
-            if (!pointInBounds(px, py, sb)) {
-              notifyGuestBlocked('Sign in with Twitch to draw outside the starter area');
-              scheduleRender();
-              return;
+        const basePts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
+        const useCustom = layer !== null || state.ditherMode !== 'solid' || state.symmetryMode !== 'off';
+
+        if (!useCustom) {
+          if (!canEditLivePoints(basePts)) {
+            scheduleRender();
+            return;
+          }
+          editHistory.begin('live', state.tool);
+          for (const [px, py] of basePts) {
+            const before = readPixelFromChunk(px, py);
+            editHistory.record(px, py, before, state.rgb);
+            setPixelInChunk(px, py, state.rgb.r, state.rgb.g, state.rgb.b);
+          }
+          editHistory.commit();
+          updateClipboardUI();
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              encodeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.rgb.r, state.rgb.g, state.rgb.b, state.brushSize)
+            );
+          }
+        } else {
+          const [ax, ay] = effectiveSymAxis();
+          const seen = new Set<string>();
+          const ops: WorldPixel[] = [];
+          const liveCheck: PointTuple[] = [];
+          for (const [bx, by] of basePts) {
+            for (const [px, py] of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+              const k = `${px},${py}`;
+              if (seen.has(k)) continue;
+              seen.add(k);
+              const col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
+              if (!col) continue;
+              ops.push({ x: px, y: py, r: col.r, g: col.g, b: col.b });
+              if (!layer) liveCheck.push([px, py]);
             }
           }
-        }
-        const blocker = findBlockingForPoints(pts);
-        if (blocker) {
-          notifyClaimBlocked(blocker.owner);
-          scheduleRender();
-          return;
-        }
-        for (const [px, py] of pts) {
-          setPixelInChunk(px, py, state.rgb.r, state.rgb.g, state.rgb.b);
-        }
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            encodeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.rgb.r, state.rgb.g, state.rgb.b, state.brushSize)
-          );
+          if (layer) {
+            editHistory.begin(layer.id, state.tool);
+            for (const op of ops) {
+              const before = getLayerPixel(layer, op.x, op.y);
+              const after: RGB = { r: op.r, g: op.g, b: op.b };
+              setLayerPixel(layer, op.x, op.y, after);
+              markLayerChunkDirty(layer.id, chunkOf(op.x), chunkOf(op.y));
+              editHistory.record(op.x, op.y, before, after);
+            }
+            editHistory.commit();
+            saveLayersDebounced();
+            renderLayersUI();
+            updateClipboardUI();
+          } else if (canEditLivePoints(liveCheck)) {
+            paceBatchesToLive(ops, state.tool, 'live');
+          }
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Shape too large');
@@ -2131,6 +3509,12 @@ function updateClipboardUI(): void {
   const hasSel = state.selection !== null;
   const hasClip = clipboard !== null;
   const inPaste = state.tool === 'paste' && hasClip;
+  const activeDraft = getActiveDraftLayer();
+  const canOutlineDraft = activeDraft !== null && layerPixelCount(activeDraft) > 0;
+
+  setToolbarDisabled(btnUndo, !editHistory.canUndo());
+  setToolbarDisabled(btnRedo, !editHistory.canRedo());
+  setToolbarDisabled(btnOutline, !(inPaste || hasSel || canOutlineDraft));
 
   setToolbarDisabled(btnSelCopy, !hasSel);
   setToolbarDisabled(btnSelCut, !hasSel);
@@ -2153,7 +3537,7 @@ function updateClipboardUI(): void {
   } else if (clipboard) {
     clipboardStatus.textContent = `Clip ${clipboard.w}×${clipboard.h}`;
   } else {
-    clipboardStatus.textContent = 'No selection';
+    clipboardStatus.textContent = activeDraft ? `Layer: ${activeDraft.name}` : 'Live Canvas';
   }
 }
 
@@ -2163,6 +3547,10 @@ function updateCanvasCursor(): void {
     mode = 'grabbing';
   } else if (state.spaceHeld || state.tool === 'pan') {
     mode = 'pan';
+  } else if (symDragKind || hoverSymKind) {
+    mode = symDragKind || hoverSymKind;
+  } else if (movingRefImage) {
+    mode = 'move-ref';
   } else if (state.altHeld) {
     mode = 'eyedropper';
   }
@@ -2216,6 +3604,33 @@ function copySelection(silentToast = false): boolean {
 function eraseSelection(): boolean {
   const sel = state.selection;
   if (!sel) return false;
+  const layer = getActiveDraftLayer();
+  if (layer) {
+    if (layer.locked) {
+      showToast(`${layer.name} is locked`);
+      return false;
+    }
+    editHistory.begin(layer.id, 'Erase Selection');
+    for (let y = 0; y < sel.h; y++) {
+      const wy = sel.y + BigInt(y);
+      for (let x = 0; x < sel.w; x++) {
+        const wx = sel.x + BigInt(x);
+        const before = getLayerPixel(layer, wx, wy);
+        if (!before) continue;
+        setLayerPixel(layer, wx, wy, null);
+        markLayerChunkDirty(layer.id, chunkOf(wx), chunkOf(wy));
+        editHistory.record(wx, wy, before, null);
+      }
+    }
+    editHistory.commit();
+    state.selection = null;
+    saveLayersDebounced();
+    renderLayersUI();
+    updateClipboardUI();
+    scheduleRender();
+    return true;
+  }
+
   if (!canGuestWrite()) {
     showToast('Sign in with Twitch to draw');
     return false;
@@ -2241,6 +3656,19 @@ function eraseSelection(): boolean {
     notifyClaimBlocked(blocker.owner);
     return false;
   }
+  if (sel.w * sel.h <= 65_536) {
+    editHistory.begin('live', 'Erase Selection');
+    const white: RGB = { r: 255, g: 255, b: 255 };
+    for (let y = 0; y < sel.h; y++) {
+      const wy = sel.y + BigInt(y);
+      for (let x = 0; x < sel.w; x++) {
+        const wx = sel.x + BigInt(x);
+        const before = readPixelFromChunk(wx, wy);
+        editHistory.record(wx, wy, before, white);
+      }
+    }
+    editHistory.commit();
+  }
   fillWorldRectLocal(sel, '#ffffff');
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(encodeShape(TOOL.RECT_FILLED, sel.x, sel.y, x1, y1, 255, 255, 255, 1));
@@ -2254,37 +3682,43 @@ function eraseSelection(): boolean {
 function cutSelection(): void {
   const sel = state.selection;
   if (!sel) return;
-  if (!canGuestWrite()) {
-    showToast('Sign in with Twitch to draw');
-    return;
-  }
-  if (sel.w > MAX_CLIPBOARD_DIM || sel.h > MAX_CLIPBOARD_DIM) {
-    showToast(`Selection too large to cut (max ${MAX_CLIPBOARD_DIM}×${MAX_CLIPBOARD_DIM})`);
-    return;
-  }
-  if (viewportSendTimer !== null) {
-    sendViewportNow();
-  }
-  const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
-  if (!rectWithinBounds(sel, bounds)) {
-    showToast('Move selection into view before cutting');
-    return;
-  }
-  const sb = activeStarterBounds();
-  if (sb && !rectInBounds(sel.x, sel.y, sel.x + BigInt(sel.w - 1), sel.y + BigInt(sel.h - 1), sb)) {
-    showToast('Sign in with Twitch to draw outside the starter area');
-    return;
-  }
-  const blocker = findBlockingClaimForRect(
-    visibleClaims,
-    sel.x,
-    sel.y,
-    sel.x + BigInt(sel.w - 1),
-    sel.y + BigInt(sel.h - 1),
-    effectiveClaimUser()
-  );
-  if (blocker) {
-    notifyClaimBlocked(blocker.owner);
+  const layer = getActiveDraftLayer();
+  if (!layer) {
+    if (!canGuestWrite()) {
+      showToast('Sign in with Twitch to draw');
+      return;
+    }
+    if (sel.w > MAX_CLIPBOARD_DIM || sel.h > MAX_CLIPBOARD_DIM) {
+      showToast(`Selection too large to cut (max ${MAX_CLIPBOARD_DIM}×${MAX_CLIPBOARD_DIM})`);
+      return;
+    }
+    if (viewportSendTimer !== null) {
+      sendViewportNow();
+    }
+    const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
+    if (!rectWithinBounds(sel, bounds)) {
+      showToast('Move selection into view before cutting');
+      return;
+    }
+    const sb = activeStarterBounds();
+    if (sb && !rectInBounds(sel.x, sel.y, sel.x + BigInt(sel.w - 1), sel.y + BigInt(sel.h - 1), sb)) {
+      showToast('Sign in with Twitch to draw outside the starter area');
+      return;
+    }
+    const blocker = findBlockingClaimForRect(
+      visibleClaims,
+      sel.x,
+      sel.y,
+      sel.x + BigInt(sel.w - 1),
+      sel.y + BigInt(sel.h - 1),
+      effectiveClaimUser()
+    );
+    if (blocker) {
+      notifyClaimBlocked(blocker.owner);
+      return;
+    }
+  } else if (layer.locked) {
+    showToast(`${layer.name} is locked`);
     return;
   }
   if (!copySelection(true)) return;
@@ -2331,6 +3765,42 @@ function clearSelectionOrPaste(): void {
 
 function stampClipboardAt(wx: bigint, wy: bigint): void {
   if (!clipboard) return;
+  const [ox, oy] = stampTopLeft(wx, wy, clipboard.w, clipboard.h);
+  const layer = getActiveDraftLayer();
+  if (layer) {
+    if (layer.locked) {
+      showToast(`${layer.name} is locked`);
+      return;
+    }
+    editHistory.begin(layer.id, 'Stamp');
+    let stamped = 0;
+    for (let y = 0; y < clipboard.h; y++) {
+      const py = oy + BigInt(y);
+      for (let x = 0; x < clipboard.w; x++) {
+        const off = (y * clipboard.w + x) * 4;
+        const r = clipboard.rgba[off];
+        const g = clipboard.rgba[off + 1];
+        const b = clipboard.rgba[off + 2];
+        if (clipboard.rgba[off + 3] === 0) continue;
+        if (state.transparentWhite && r === 255 && g === 255 && b === 255) continue;
+        const px = ox + BigInt(x);
+        const before = getLayerPixel(layer, px, py);
+        const after: RGB = { r, g, b };
+        setLayerPixel(layer, px, py, after);
+        markLayerChunkDirty(layer.id, chunkOf(px), chunkOf(py));
+        editHistory.record(px, py, before, after);
+        stamped++;
+      }
+    }
+    editHistory.commit();
+    saveLayersDebounced();
+    renderLayersUI();
+    updateClipboardUI();
+    scheduleRender();
+    showToast(stamped > 0 ? `Stamped ${clipboard.w}×${clipboard.h} on ${layer.name}` : 'Nothing to stamp');
+    return;
+  }
+
   if (!canGuestWrite()) {
     showToast('Sign in with Twitch to draw');
     return;
@@ -2338,7 +3808,6 @@ function stampClipboardAt(wx: bigint, wy: bigint): void {
   if (viewportSendTimer !== null) {
     sendViewportNow();
   }
-  const [ox, oy] = stampTopLeft(wx, wy, clipboard.w, clipboard.h);
   const bounds = computeEditBounds(state.syncedCamX, state.syncedCamY, state.syncedViewW, state.syncedViewH);
   const res = buildStampBatches(clipboard, ox, oy, bounds, state.transparentWhite);
   if (res.totalPixels === 0) {
@@ -2368,12 +3837,20 @@ function stampClipboardAt(wx: bigint, wy: bigint): void {
     }
   }
 
+  editHistory.begin('live', 'Stamp');
   for (const batch of res.batches) {
+    for (const p of batch.pixels) {
+      const px = batch.baseX + BigInt(p.dx);
+      const py = batch.baseY + BigInt(p.dy);
+      editHistory.record(px, py, readPixelFromChunk(px, py), { r: p.r, g: p.g, b: p.b });
+    }
     applyPixelBatchLocal(batch.baseX, batch.baseY, batch.pixels);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(encodePixelBatch(batch.baseX, batch.baseY, batch.pixels));
     }
   }
+  editHistory.commit();
+  updateClipboardUI();
   scheduleRender();
   if (res.clippedPixels > 0) {
     showToast(`Stamped ${clipboard.w}×${clipboard.h} (${res.clippedPixels} px clipped)`);
@@ -2381,6 +3858,136 @@ function stampClipboardAt(wx: bigint, wy: bigint): void {
     showToast(`Stamped ${clipboard.w}×${clipboard.h}`);
   }
 }
+
+function outlineActiveSelection(): void {
+  const sel = state.selection;
+  if (!sel) return;
+  if (sel.w > MAX_CLIPBOARD_DIM || sel.h > MAX_CLIPBOARD_DIM) {
+    showToast(`Selection too large to outline (max ${MAX_CLIPBOARD_DIM}×${MAX_CLIPBOARD_DIM})`);
+    return;
+  }
+
+  const layer = getActiveDraftLayer();
+  const filled: PointTuple[] = [];
+  if (layer) {
+    if (layer.locked) {
+      showToast(`${layer.name} is locked`);
+      return;
+    }
+    for (let y = 0; y < sel.h; y++) {
+      const wy = sel.y + BigInt(y);
+      for (let x = 0; x < sel.w; x++) {
+        const wx = sel.x + BigInt(x);
+        if (getLayerPixel(layer, wx, wy)) {
+          filled.push([wx, wy]);
+        }
+      }
+    }
+    if (filled.length === 0) {
+      showToast('No pixels inside selection to outline');
+      return;
+    }
+    const outlinePts = computeOutlinePoints(filled);
+    if (outlinePts.length === 0) return;
+    editHistory.begin(layer.id, 'Outline 1px');
+    for (const [ox, oy] of outlinePts) {
+      const before = getLayerPixel(layer, ox, oy);
+      setLayerPixel(layer, ox, oy, state.rgb);
+      markLayerChunkDirty(layer.id, chunkOf(ox), chunkOf(oy));
+      editHistory.record(ox, oy, before, state.rgb);
+    }
+    editHistory.commit();
+    saveLayersDebounced();
+    renderLayersUI();
+    updateClipboardUI();
+    scheduleRender();
+    showToast(`Added ${outlinePts.length}px outline to ${layer.name}`);
+    return;
+  }
+
+  for (let y = 0; y < sel.h; y++) {
+    const wy = sel.y + BigInt(y);
+    for (let x = 0; x < sel.w; x++) {
+      const wx = sel.x + BigInt(x);
+      const p = readPixelFromChunk(wx, wy);
+      if (p.r === 255 && p.g === 255 && p.b === 255) continue;
+      filled.push([wx, wy]);
+    }
+  }
+  if (filled.length === 0) {
+    showToast('No non-white pixels inside selection to outline');
+    return;
+  }
+  const outlinePts = computeOutlinePoints(filled);
+  if (outlinePts.length === 0) return;
+  const ops: WorldPixel[] = outlinePts.map(([ox, oy]) => ({
+    x: ox,
+    y: oy,
+    r: state.rgb.r,
+    g: state.rgb.g,
+    b: state.rgb.b,
+  }));
+  paceBatchesToLive(ops, 'Outline 1px', 'live', (sent, skipped) => {
+    if (sent > 0 || skipped > 0) {
+      showToast(
+        skipped > 0
+          ? `Added ${sent}px outline (${skipped} blocked/clipped)`
+          : `Added ${sent}px outline`
+      );
+    }
+  });
+}
+
+function outlineActiveDraftLayer(): void {
+  const layer = getActiveDraftLayer();
+  if (!layer) {
+    showToast('Select a canvas area, draft layer, or Paste stamp first');
+    return;
+  }
+  if (layer.locked) {
+    showToast(`${layer.name} is locked`);
+    return;
+  }
+  const pixels = layerAllPixels(layer);
+  if (pixels.length === 0) {
+    showToast(`${layer.name} is empty`);
+    return;
+  }
+  const outlinePts = computeOutlinePoints(pixels.map((p) => [p.x, p.y] as const));
+  if (outlinePts.length === 0) return;
+
+  editHistory.begin(layer.id, 'Outline 1px');
+  for (const [ox, oy] of outlinePts) {
+    const before = getLayerPixel(layer, ox, oy);
+    setLayerPixel(layer, ox, oy, state.rgb);
+    markLayerChunkDirty(layer.id, chunkOf(ox), chunkOf(oy));
+    editHistory.record(ox, oy, before, state.rgb);
+  }
+  editHistory.commit();
+  saveLayersDebounced();
+  renderLayersUI();
+  updateClipboardUI();
+  scheduleRender();
+  showToast(`Added ${outlinePts.length}px outline to ${layer.name}`);
+}
+
+onToolbarAction(btnUndo, () => performUndo());
+onToolbarAction(btnRedo, () => performRedo());
+onToolbarAction(btnOutline, () => {
+  if (state.tool === 'paste' && clipboard) {
+    clipboard = outlineClipboardBuffer(clipboard, state.rgb, state.transparentWhite);
+    rebuildClipboardPreview();
+    updateClipboardUI();
+    scheduleRender();
+    showToast(`Outlined stamp (${clipboard.w}×${clipboard.h})`);
+    return;
+  }
+  if (state.selection) {
+    outlineActiveSelection();
+    return;
+  }
+  outlineActiveDraftLayer();
+});
 
 function onToolbarAction(btn: HTMLButtonElement, fn: () => void): void {
   btn.addEventListener('click', () => {
@@ -2488,9 +4095,612 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('.size-btn')) {
 colorPicker.addEventListener('input', () => setColor(colorPicker.value));
 colorHex.addEventListener('change', () => {
   if (!setColor(colorHex.value)) {
-    colorHex.value = rgbToHex(state.rgb.r, state.rgb.g, state.rgb.b);
+    const active = state.activeColorSlot === 'primary' ? state.rgb : state.secondaryRgb;
+    colorHex.value = rgbToHex(active.r, active.g, active.b);
   }
 });
+
+btnSlotPrimary.addEventListener('click', () => setActiveColorSlot('primary'));
+btnSlotSecondary.addEventListener('click', () => setActiveColorSlot('secondary'));
+btnSwapColors.addEventListener('click', () => swapPrimarySecondaryColors());
+
+palettePresetSelect.addEventListener('change', () => {
+  applyPalettePreset(palettePresetSelect.value);
+});
+btnPaletteImport.addEventListener('click', () => {
+  paletteImportBox.hidden = !paletteImportBox.hidden;
+  if (!paletteImportBox.hidden) {
+    paletteImportText.focus();
+  }
+});
+btnPaletteImportApply.addEventListener('click', () => {
+  const parsed = parsePaletteText(paletteImportText.value);
+  if (parsed.length === 0) {
+    showToast('No #rrggbb hex or .gpl RGB colors found');
+    return;
+  }
+  state.customPalette = parsed;
+  let customOpt = palettePresetSelect.querySelector<HTMLOptionElement>('option[value="custom"]');
+  if (!customOpt) {
+    customOpt = document.createElement('option');
+    customOpt.value = 'custom';
+    palettePresetSelect.appendChild(customOpt);
+  }
+  customOpt.textContent = `Custom (${parsed.length})`;
+  palettePresetSelect.value = 'custom';
+  applyPalettePreset('custom');
+  paletteImportBox.hidden = true;
+  showToast(`Loaded ${parsed.length} palette colors`);
+});
+
+for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-dither]')) {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.dither as DitherMode | undefined;
+    if (!mode) return;
+    state.ditherMode = mode;
+    for (const b of document.querySelectorAll<HTMLButtonElement>('[data-dither]')) {
+      const on = b.dataset.dither === mode;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    showToast(`Pattern: ${btn.textContent?.trim() || mode}`);
+    scheduleRender();
+  });
+}
+
+for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-sym]')) {
+  btn.addEventListener('click', () => {
+    const sym = btn.dataset.sym as SymmetryMode | undefined;
+    if (!sym) return;
+    if (state.symmetryMode === 'off' && sym !== 'off' && !state.symAxisPlaced) {
+      const [cx, cy] = effectiveSymAxis();
+      state.symmetryAxisX = cx;
+      state.symmetryAxisY = cy;
+      state.symAxisPlaced = true;
+    }
+    state.symmetryMode = sym;
+    for (const b of document.querySelectorAll<HTMLButtonElement>('[data-sym]')) {
+      const on = b.dataset.sym === sym;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    showToast(sym === 'off' ? 'Symmetry: Off' : `Symmetry: ${btn.textContent?.trim()}`);
+    scheduleRender();
+  });
+}
+
+btnSymCenter.addEventListener('click', () => centerSymmetryAxis());
+
+optPixelPerfect.addEventListener('change', () => {
+  state.pixelPerfect = optPixelPerfect.checked;
+  showToast(state.pixelPerfect ? 'Pixel-perfect 1px strokes: On' : 'Pixel-perfect: Off');
+});
+
+optShadeDarken.addEventListener('change', () => {
+  state.shadeDarken = optShadeDarken.checked;
+});
+optShadeHueShift.addEventListener('change', () => {
+  state.shadeHueShift = optShadeHueShift.checked;
+});
+
+optTileGrid.addEventListener('change', () => {
+  state.tileGridSize = Number(optTileGrid.value) || 0;
+  scheduleRender();
+});
+
+optMinimap.addEventListener('change', () => {
+  state.minimapVisible = optMinimap.checked;
+  minimapPanel.hidden = !state.minimapVisible;
+  if (state.minimapVisible) {
+    clampMinimapToViewport();
+    scheduleRender();
+  }
+});
+
+// --- Client-Side Layers & Reference Trace UI ---
+function setActiveLayer(id: 'live' | string): void {
+  if (id !== 'live' && !draftLayers.some((l) => l.id === id)) {
+    activeLayerId = 'live';
+  } else {
+    activeLayerId = id;
+  }
+  const activeDraft = getActiveDraftLayer();
+  if (activeDraft) {
+    canvasLayerBadge.textContent = activeDraft.name.slice(0, 8);
+    btnCanvasLayers.classList.add('is-draft');
+    layerModeHint.textContent = `Sketching locally on "${activeDraft.name}" (stored on this device until committed).`;
+  } else {
+    canvasLayerBadge.textContent = 'Live';
+    btnCanvasLayers.classList.remove('is-draft');
+    layerModeHint.textContent = 'Drawing directly on the shared live canvas.';
+  }
+  renderLayersUI();
+  updateClipboardUI();
+}
+
+function renderLayersUI(): void {
+  layersListEl.textContent = '';
+
+  const activeDraft = getActiveDraftLayer();
+  const hasVisibleDraftPixels = draftLayers.some((l) => l.visible && layerPixelCount(l) > 0);
+  btnLayerCommit.disabled = !activeDraft || layerPixelCount(activeDraft) === 0;
+  btnLayerCommitAll.disabled = !hasVisibleDraftPixels;
+  btnLayerOutline.disabled = !activeDraft || layerPixelCount(activeDraft) === 0;
+
+  // Render draft layers top-to-bottom (reversed array index for visual stack order).
+  for (let i = draftLayers.length - 1; i >= 0; i--) {
+    const layer = draftLayers[i];
+    const isActive = activeLayerId === layer.id;
+    const count = layerPixelCount(layer);
+
+    const li = document.createElement('li');
+    li.className = `layer-row${isActive ? ' is-active' : ''}`;
+
+    const top = document.createElement('div');
+    top.className = 'layer-row-top';
+
+    const selBtn = document.createElement('button');
+    selBtn.type = 'button';
+    selBtn.className = 'layer-select-btn';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'layer-name';
+    nameSpan.textContent = layer.name;
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'layer-meta mono-readout';
+    metaSpan.textContent = `${count} px`;
+    selBtn.append(nameSpan, metaSpan);
+    selBtn.addEventListener('click', () => setActiveLayer(layer.id));
+
+    const visBtn = document.createElement('button');
+    visBtn.type = 'button';
+    visBtn.className = 'ghost-btn mini-btn';
+    visBtn.textContent = layer.visible ? 'Hide' : 'Show';
+    visBtn.setAttribute('aria-pressed', layer.visible ? 'true' : 'false');
+    visBtn.addEventListener('click', () => {
+      layer.visible = !layer.visible;
+      saveLayersDebounced();
+      renderLayersUI();
+      scheduleRender();
+    });
+
+    const lockBtn = document.createElement('button');
+    lockBtn.type = 'button';
+    lockBtn.className = 'ghost-btn mini-btn';
+    lockBtn.textContent = layer.locked ? 'Unlock' : 'Lock';
+    lockBtn.setAttribute('aria-pressed', layer.locked ? 'true' : 'false');
+    lockBtn.addEventListener('click', () => {
+      layer.locked = !layer.locked;
+      saveLayersDebounced();
+      renderLayersUI();
+    });
+
+    top.append(selBtn, visBtn, lockBtn);
+
+    const controls = document.createElement('div');
+    controls.className = 'layer-row-controls';
+
+    const opLabel = document.createElement('label');
+    opLabel.className = 'popover-sublabel';
+    opLabel.textContent = `${Math.round(layer.opacity * 100)}%`;
+
+    const opSlider = document.createElement('input');
+    opSlider.type = 'range';
+    opSlider.className = 'studio-slider';
+    opSlider.min = '0';
+    opSlider.max = '100';
+    opSlider.step = '5';
+    opSlider.value = String(Math.round(layer.opacity * 100));
+    opSlider.setAttribute('aria-label', `${layer.name} opacity`);
+    syncRangeSlider(opSlider);
+    opSlider.addEventListener('input', () => {
+      syncRangeSlider(opSlider);
+      layer.opacity = Number(opSlider.value) / 100;
+      opLabel.textContent = `${opSlider.value}%`;
+      scheduleRender();
+    });
+    opSlider.addEventListener('change', () => saveLayersDebounced());
+
+    const upBtn = document.createElement('button');
+    upBtn.type = 'button';
+    upBtn.className = 'ghost-btn mini-btn';
+    upBtn.textContent = '↑';
+    upBtn.title = 'Move layer up';
+    upBtn.disabled = i === draftLayers.length - 1;
+    upBtn.addEventListener('click', () => {
+      [draftLayers[i], draftLayers[i + 1]] = [draftLayers[i + 1], draftLayers[i]];
+      saveLayersDebounced();
+      renderLayersUI();
+      scheduleRender();
+    });
+
+    const downBtn = document.createElement('button');
+    downBtn.type = 'button';
+    downBtn.className = 'ghost-btn mini-btn';
+    downBtn.textContent = '↓';
+    downBtn.title = 'Move layer down';
+    downBtn.disabled = i === 0;
+    downBtn.addEventListener('click', () => {
+      [draftLayers[i], draftLayers[i - 1]] = [draftLayers[i - 1], draftLayers[i]];
+      saveLayersDebounced();
+      renderLayersUI();
+      scheduleRender();
+    });
+
+    const mergeBtn = document.createElement('button');
+    mergeBtn.type = 'button';
+    mergeBtn.className = 'ghost-btn mini-btn';
+    mergeBtn.textContent = 'Merge ↓';
+    mergeBtn.title = i === 0 ? 'Merge down into Live Shared Canvas' : `Merge down into ${draftLayers[i - 1].name}`;
+    mergeBtn.disabled = count === 0;
+    mergeBtn.addEventListener('click', () => {
+      if (i === 0) {
+        commitDraftLayerToLive(layer, true);
+        return;
+      }
+      const lower = draftLayers[i - 1];
+      if (!lower || lower.locked) {
+        showToast('Lower layer is locked');
+        return;
+      }
+      mergeLayerDown(layer, lower);
+      invalidateLayerCache(lower.id);
+      invalidateLayerCache(layer.id);
+      editHistory.purgeLayer(layer.id);
+      draftLayers.splice(i, 1);
+      setActiveLayer(lower.id);
+      saveLayersDebounced();
+      scheduleRender();
+      showToast(`Merged into ${lower.name}`);
+    });
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'ghost-btn mini-btn';
+    clearBtn.textContent = 'Clear';
+    clearBtn.disabled = count === 0 || layer.locked;
+    clearBtn.addEventListener('click', () => {
+      const removed = clearLayer(layer);
+      if (removed.length > 0) {
+        editHistory.push({
+          target: layer.id,
+          label: `Clear ${layer.name}`,
+          diffs: removed.map((r) => ({ x: r.x, y: r.y, before: r.before, after: null })),
+        });
+      }
+      invalidateLayerCache(layer.id);
+      saveLayersDebounced();
+      renderLayersUI();
+      updateClipboardUI();
+      scheduleRender();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'danger-btn mini-btn';
+    delBtn.textContent = '×';
+    delBtn.title = 'Delete layer';
+    delBtn.addEventListener('click', () => {
+      draftLayers.splice(i, 1);
+      invalidateLayerCache(layer.id);
+      editHistory.purgeLayer(layer.id);
+      if (activeLayerId === layer.id) {
+        setActiveLayer(draftLayers.length > 0 ? draftLayers[draftLayers.length - 1].id : 'live');
+      } else {
+        renderLayersUI();
+      }
+      saveLayersDebounced();
+      scheduleRender();
+    });
+
+    controls.append(opSlider, opLabel, upBtn, downBtn, mergeBtn, clearBtn, delBtn);
+    li.append(top, controls);
+    layersListEl.appendChild(li);
+  }
+
+  // Pinned shared Live Canvas row at bottom
+  const liveLi = document.createElement('li');
+  liveLi.className = `layer-row${activeLayerId === 'live' ? ' is-active' : ''}`;
+  const liveTop = document.createElement('div');
+  liveTop.className = 'layer-row-top';
+  const liveBtn = document.createElement('button');
+  liveBtn.type = 'button';
+  liveBtn.className = 'layer-select-btn';
+  const liveName = document.createElement('span');
+  liveName.className = 'layer-name';
+  liveName.textContent = 'Live Shared Canvas';
+  const liveMeta = document.createElement('span');
+  liveMeta.className = 'layer-meta';
+  liveMeta.textContent = 'Multiplayer';
+  liveBtn.append(liveName, liveMeta);
+  liveBtn.addEventListener('click', () => setActiveLayer('live'));
+  liveTop.appendChild(liveBtn);
+  liveLi.appendChild(liveTop);
+  layersListEl.appendChild(liveLi);
+}
+
+btnLayerAdd.addEventListener('click', () => {
+  const id = `layer-${Date.now()}-${layerSeq}`;
+  const name = `Layer ${layerSeq++}`;
+  draftLayers.push(createDraftLayer(id, name));
+  setActiveLayer(id);
+  saveLayersDebounced();
+  scheduleRender();
+});
+
+function commitDraftLayerToLive(layer: DraftLayerData, removeAfterMerge: boolean): void {
+  const pixels =
+    layer.opacity >= 0.999
+      ? layerAllPixels(layer)
+      : compositeVisibleLayers([{ ...layer, visible: true }], readPixelFromChunk);
+  if (pixels.length === 0) {
+    showToast(`${layer.name} is empty`);
+    return;
+  }
+  const label = removeAfterMerge ? `Merge ${layer.name} to Live` : `Commit ${layer.name}`;
+  paceBatchesToLive(pixels, label, 'live', (sent, skipped) => {
+    if (removeAfterMerge) {
+      const idx = draftLayers.indexOf(layer);
+      if (idx >= 0) draftLayers.splice(idx, 1);
+      invalidateLayerCache(layer.id);
+      editHistory.purgeLayer(layer.id);
+      saveLayersDebounced();
+      setActiveLayer(draftLayers.length > 0 ? draftLayers[draftLayers.length - 1].id : 'live');
+      scheduleRender();
+      showToast(
+        skipped > 0
+          ? `Merged ${sent} px to Live Canvas (${skipped} blocked/clipped)`
+          : `Merged ${sent} px into Live Canvas`
+      );
+      return;
+    }
+    layer.visible = false;
+    saveLayersDebounced();
+    setActiveLayer('live');
+    scheduleRender();
+    showToast(
+      skipped > 0
+        ? `Committed ${sent} px (${skipped} blocked/clipped) · ${layer.name} hidden`
+        : `Committed ${sent} px to live canvas · ${layer.name} hidden`
+    );
+  });
+}
+
+btnLayerCommit.addEventListener('click', () => {
+  const layer = getActiveDraftLayer();
+  if (!layer) return;
+  commitDraftLayerToLive(layer, false);
+});
+
+btnLayerCommitAll.addEventListener('click', () => {
+  const visible = draftLayers.filter((l) => l.visible && layerPixelCount(l) > 0);
+  if (visible.length === 0) return;
+  const pixels = compositeVisibleLayers(draftLayers, readPixelFromChunk);
+  if (pixels.length === 0) return;
+  paceBatchesToLive(pixels, 'Commit Visible Layers', 'live', (sent, skipped) => {
+    for (const l of visible) l.visible = false;
+    saveLayersDebounced();
+    setActiveLayer('live');
+    scheduleRender();
+    showToast(
+      skipped > 0
+        ? `Committed ${sent} px (${skipped} blocked/clipped) · layers hidden`
+        : `Committed ${sent} px from visible layers`
+    );
+  });
+});
+
+btnLayerOutline.addEventListener('click', () => outlineActiveDraftLayer());
+btnLayerCommitCancel.addEventListener('click', () => cancelLiveCommit());
+
+// --- Reference Trace Image ---
+function syncRefUI(): void {
+  if (!refImage) {
+    refControlsEl.hidden = true;
+    movingRefImage = false;
+    btnRefMove.setAttribute('aria-pressed', 'false');
+    updateCanvasCursor();
+    return;
+  }
+  refControlsEl.hidden = false;
+  refOpacityInput.value = String(Math.round(refImage.opacity * 100));
+  refOpacityVal.textContent = `${refOpacityInput.value}%`;
+  syncRangeSlider(refOpacityInput);
+  btnRefMove.setAttribute('aria-pressed', movingRefImage ? 'true' : 'false');
+  btnRefVis.textContent = refImage.visible ? 'Hide' : 'Show';
+}
+
+btnRefLoad.addEventListener('click', () => refImageInput.click());
+refImageInput.addEventListener('change', () => {
+  const file = refImageInput.files?.[0];
+  refImageInput.value = '';
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(url);
+    const w = Math.max(1, img.naturalWidth);
+    const h = Math.max(1, img.naturalHeight);
+    refImage = {
+      img,
+      x: state.camX + BigInt(Math.max(0, Math.floor((state.viewW - Math.min(state.viewW, w)) / 2))),
+      y: state.camY + BigInt(Math.max(0, Math.floor((state.viewH - Math.min(state.viewH, h)) / 2))),
+      w,
+      h,
+      opacity: 0.35,
+      visible: true,
+    };
+    syncRefUI();
+    scheduleRender();
+    showToast(`Loaded reference image (${w}×${h})`);
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    showToast('Failed to load image file');
+  };
+  img.src = url;
+});
+
+refOpacityInput.addEventListener('input', () => {
+  syncRangeSlider(refOpacityInput);
+  refOpacityVal.textContent = `${refOpacityInput.value}%`;
+  if (refImage) {
+    refImage.opacity = Number(refOpacityInput.value) / 100;
+    scheduleRender();
+  }
+});
+
+btnRefMove.addEventListener('click', () => {
+  if (!refImage) return;
+  movingRefImage = !movingRefImage;
+  syncRefUI();
+  updateCanvasCursor();
+  if (movingRefImage) closePopover(canvasLayersPopover);
+  showToast(movingRefImage ? 'Drag canvas to move reference image' : 'Stopped moving reference image');
+});
+
+btnRefFitView.addEventListener('click', () => {
+  if (!refImage) return;
+  const scale = Math.min(state.viewW / Math.max(1, refImage.img.naturalWidth), state.viewH / Math.max(1, refImage.img.naturalHeight));
+  refImage.w = Math.max(1, Math.round(refImage.img.naturalWidth * scale));
+  refImage.h = Math.max(1, Math.round(refImage.img.naturalHeight * scale));
+  refImage.x = state.camX + BigInt(Math.floor((state.viewW - refImage.w) / 2));
+  refImage.y = state.camY + BigInt(Math.floor((state.viewH - refImage.h) / 2));
+  scheduleRender();
+});
+
+btnRefFitClaim.addEventListener('click', () => {
+  if (!refImage) return;
+  if (!ownedClaim) {
+    showToast('No personal claim found — create a claim first');
+    return;
+  }
+  const scale = Math.min(ownedClaim.width / Math.max(1, refImage.img.naturalWidth), ownedClaim.height / Math.max(1, refImage.img.naturalHeight));
+  refImage.w = Math.max(1, Math.round(refImage.img.naturalWidth * scale));
+  refImage.h = Math.max(1, Math.round(refImage.img.naturalHeight * scale));
+  refImage.x = ownedClaim.minX + BigInt(Math.floor((ownedClaim.width - refImage.w) / 2));
+  refImage.y = ownedClaim.minY + BigInt(Math.floor((ownedClaim.height - refImage.h) / 2));
+  scheduleRender();
+});
+
+btnRefSmaller.addEventListener('click', () => {
+  if (!refImage) return;
+  refImage.w = Math.max(2, Math.round(refImage.w * 0.5));
+  refImage.h = Math.max(2, Math.round(refImage.h * 0.5));
+  scheduleRender();
+});
+
+btnRefLarger.addEventListener('click', () => {
+  if (!refImage) return;
+  refImage.w = Math.min(4096, refImage.w * 2);
+  refImage.h = Math.min(4096, refImage.h * 2);
+  scheduleRender();
+});
+
+btnRefVis.addEventListener('click', () => {
+  if (!refImage) return;
+  refImage.visible = !refImage.visible;
+  syncRefUI();
+  scheduleRender();
+});
+
+btnRefRemove.addEventListener('click', () => {
+  refImage = null;
+  syncRefUI();
+  scheduleRender();
+});
+
+// --- Draggable 1x Minimap Preview (per drag guide) ---
+let minimapDockIdx = 0;
+
+function moveMinimapTo(left: number, top: number): void {
+  const maxLeft = Math.max(0, window.innerWidth - minimapPanel.offsetWidth);
+  const maxTop = Math.max(0, window.innerHeight - minimapPanel.offsetHeight);
+  minimapPanel.style.right = 'auto';
+  minimapPanel.style.bottom = 'auto';
+  minimapPanel.style.left = `${Math.max(0, Math.min(left, maxLeft))}px`;
+  minimapPanel.style.top = `${Math.max(0, Math.min(top, maxTop))}px`;
+}
+
+function clampMinimapToViewport(): void {
+  if (minimapPanel.hidden || !minimapPanel.style.left) return;
+  const r = minimapPanel.getBoundingClientRect();
+  moveMinimapTo(r.left, r.top);
+}
+
+function initDraggableMinimap(): void {
+  let offsetX = 0;
+  let offsetY = 0;
+  let startX = 0;
+  let startY = 0;
+  let moved = false;
+
+  minimapDragHandle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const rect = minimapPanel.getBoundingClientRect();
+    offsetX = e.clientX - rect.left;
+    offsetY = e.clientY - rect.top;
+    startX = e.clientX;
+    startY = e.clientY;
+    moved = false;
+    minimapDragHandle.setPointerCapture(e.pointerId);
+  });
+
+  minimapDragHandle.addEventListener('pointermove', (e) => {
+    if (!minimapDragHandle.hasPointerCapture(e.pointerId)) return;
+    if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) < 4) return;
+    moved = true;
+    minimapDragHandle.classList.add('dragging');
+    moveMinimapTo(e.clientX - offsetX, e.clientY - offsetY);
+  });
+
+  minimapDragHandle.addEventListener('lostpointercapture', () => {
+    minimapDragHandle.classList.remove('dragging');
+  });
+
+  minimapDragHandle.addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    const r = minimapPanel.getBoundingClientRect();
+    const step = 16;
+    if (e.key === 'ArrowLeft') {
+      moveMinimapTo(r.left - step, r.top);
+      a11yStatus.textContent = '1x preview moved left';
+    } else if (e.key === 'ArrowRight') {
+      moveMinimapTo(r.left + step, r.top);
+      a11yStatus.textContent = '1x preview moved right';
+    } else if (e.key === 'ArrowUp') {
+      moveMinimapTo(r.left, r.top - step);
+      a11yStatus.textContent = '1x preview moved up';
+    } else if (e.key === 'ArrowDown') {
+      moveMinimapTo(r.left, r.top + step);
+      a11yStatus.textContent = '1x preview moved down';
+    }
+  });
+
+  btnMinimapDock.addEventListener('click', () => {
+    const pad = 16;
+    const w = minimapPanel.offsetWidth || 180;
+    const h = minimapPanel.offsetHeight || 150;
+    const corners = [
+      { left: window.innerWidth - w - pad, top: window.innerHeight - h - pad, label: 'bottom right' },
+      { left: pad, top: window.innerHeight - h - pad, label: 'bottom left' },
+      { left: pad, top: pad + 56, label: 'top left' },
+      { left: window.innerWidth - w - pad, top: pad + 56, label: 'top right' },
+    ];
+    minimapDockIdx = (minimapDockIdx + 1) % corners.length;
+    const target = corners[minimapDockIdx];
+    moveMinimapTo(target.left, target.top);
+    a11yStatus.textContent = `1x preview moved ${target.label}`;
+  });
+
+  btnMinimapClose.addEventListener('click', () => {
+    state.minimapVisible = false;
+    optMinimap.checked = false;
+    minimapPanel.hidden = true;
+  });
+
+  window.addEventListener('resize', clampMinimapToViewport);
+}
 
 optGrid.addEventListener('change', () => scheduleRender());
 optShowClaims.addEventListener('change', () => {
@@ -2534,7 +4744,14 @@ window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
     const lower = e.key.toLowerCase();
     const selectedText = window.getSelection()?.toString() ?? '';
-    if (lower === 'c' && state.selection && !selectedText) {
+    if (lower === 'z' && !selectedText) {
+      e.preventDefault();
+      if (e.shiftKey) performRedo();
+      else performUndo();
+    } else if (lower === 'y' && !selectedText) {
+      e.preventDefault();
+      performRedo();
+    } else if (lower === 'c' && state.selection && !selectedText) {
       e.preventDefault();
       copySelection();
     } else if (lower === 'x' && state.selection && !selectedText) {
@@ -2549,6 +4766,13 @@ window.addEventListener('keydown', (e) => {
   if (e.altKey) return;
 
   if (e.key === 'Escape') {
+    if (movingRefImage) {
+      movingRefImage = false;
+      syncRefUI();
+      updateCanvasCursor();
+      showToast('Stopped moving reference image');
+      return;
+    }
     if (state.tool === 'paste' || state.selection !== null) {
       e.preventDefault();
       clearSelectionOrPaste();
@@ -2572,10 +4796,9 @@ window.addEventListener('keydown', (e) => {
   }
 
   switch (e.key.toLowerCase()) {
-    case 'p':
-    case 'b':
-      selectTool('pencil');
-      break;
+    case 'p': selectTool('pencil'); break;
+    case 'b': selectTool('fill'); break;
+    case 'd': selectTool('shade'); break;
     case 'e': selectTool('eraser'); break;
     case 'l': selectTool('line'); break;
     case 'r': selectTool('rect'); break;
@@ -2584,8 +4807,10 @@ window.addEventListener('keydown', (e) => {
     case 'h': selectTool('pan'); break;
     case 's':
     case 'm':
-    case 'x':
       selectTool('select');
+      break;
+    case 'x':
+      swapPrimarySecondaryColors();
       break;
     case 'f':
       optFill.checked = !optFill.checked;
@@ -2650,6 +4875,9 @@ window.addEventListener('blur', () => {
   state.shiftHeld = false;
   state.altHeld = false;
   state.spaceHeld = false;
+  rateLimitedUntilRelease = false;
+  symDragKind = '';
+  hoverSymKind = '';
   activeTouches.clear();
   pinchState = null;
   pendingTouchDraw = null;
@@ -4297,9 +6525,12 @@ async function initApp(): Promise<void> {
   optShowClaims.checked = localStorage.getItem('pixelparty_show_claims') !== '0';
   initDialogFallbacks();
   initPopoverFallback();
+  initDraggableMinimap();
   initCopyCommandHandler();
   initToolbarRovingFallback(clipboardToolbar);
   buildPalette();
+  renderLayersUI();
+  void loadLayersFromIDB();
   selectTool('pencil');
   selectBrushSize(state.brushSize);
   updateClipboardUI();

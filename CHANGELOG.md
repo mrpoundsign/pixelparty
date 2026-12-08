@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Pixel-Art Studio Toolkit**:
+  - **Auto-Checkerboarding & Ordered Dithering**: `Solid`, `50% Checker`, `Dual Checker` (alternates Primary/Secondary), `25% Bayer`, and `75% Bayer` world-aligned patterns across Pencil, Bucket Fill, and Shapes.
+  - **Client-Side Session Layers & Trace Overlay**: Per-session sparse 64-bit local draft layers (auto-saved in IndexedDB) with visibility, opacity sliders, lock, reorder, merge down (including `Merge ↓` straight into the Live Canvas), clear, 1px auto-outline (for selections, stamps, or layers), a Reference Trace Image loader, and a rate-limit-paced `Commit Layer` / `Commit All` uploader.
+  - **Pixel-Perfect Strokes, Symmetry, Shading Brush & Bucket Fill**: 1px L-corner cleanup, draggable Horizontal/Vertical/Quad mirror lines (`Center Axis`), Hue-Shift Shading brush (`D` / `Shift` to invert), bounded Flood Fill (`B`, aborting cleanly on open/oversized regions), and rate-limit release lock with live warning banner.
+  - **Primary/Secondary Colors, Curated Palettes, Undo/Redo & 1× Preview**: Swappable Primary/Secondary slots (`X`), Recent colors strip, built-in PICO-8 / Sweetie 16 / Endesga 32 / Apollo / GameBoy presets plus Lospec `.hex`/`.gpl` import, local `Ctrl+Z` / `Ctrl+Y` Undo/Redo, configurable `8×8`–`64×64` Tile Sub-Grid, and a draggable `1× Preview` minimap window.
 - **30-Minute `#welcome` Starter Area Auto-Refresh**: Clears the starter area after 30 minutes of inactivity (`-starter-refresh-idle` / `PIXELPARTY_STARTER_REFRESH_IDLE`, default `30m`), paints a centered pixel-art `"WELCOME TO PIXELPARTY!"` banner with the PixelParty logo, and broadcasts the refreshed chunks live to connected viewers.
 - **Personal Claim PNG Export**: Added a `My Claim` preset in the Export PNG modal, an `Export PNG` button on your owned claim card in the Claims modal, and `/api/export?claim=<owner|mine>` endpoint support producing `pixelparty_claim_<owner>.png`.
 
