@@ -22,6 +22,7 @@ import (
 	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/server"
 	"github.com/mrpoundsign/pixelparty/internal/store"
+	"github.com/mrpoundsign/pixelparty/internal/welcome"
 	"github.com/mrpoundsign/pixelparty/internal/world"
 	"github.com/mrpoundsign/pixelparty/web"
 )
@@ -46,6 +47,15 @@ func envBoolOrDefault(key string, def bool) bool {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			return b
+		}
+	}
+	return def
+}
+
+func envDurationOrDefault(key string, def time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
 		}
 	}
 	return def
@@ -83,6 +93,7 @@ func main() {
 	starterSize := flag.Int64("starter-size", envInt64OrDefault("PIXELPARTY_STARTER_SIZE", 1024), "Unauthenticated guest starter area size when Twitch auth is active (0 = disabled)")
 	starterTag := flag.String("starter-tag", envOrDefault("PIXELPARTY_STARTER_TAG", "welcome"), "Hashtag bookmark to center the starter area on (empty = origin 0,0)")
 	allowGuestDraw := flag.Bool("allow-guest-draw", envBoolOrDefault("PIXELPARTY_ALLOW_GUEST_DRAW", true), "Allow unauthenticated guests to draw and chat inside the starter area when Twitch auth is active")
+	starterRefreshIdle := flag.Duration("starter-refresh-idle", envDurationOrDefault("PIXELPARTY_STARTER_REFRESH_IDLE", 30*time.Minute), "Reset starter area to welcome banner after this idle duration with no edits (0 = disabled)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -144,6 +155,11 @@ func main() {
 	h := hub.New(w, st, hubOpts...)
 	h.SetClaims(cm)
 
+	if authMgr.Enabled() && hasStarter && *starterRefreshIdle > 0 {
+		bannerOps := welcome.BuildBanner(starterCX, starterCY)
+		h.StartStarterRefresher(ctx, *starterRefreshIdle, 30*time.Second, bannerOps)
+	}
+
 	staticFS := web.StaticFS()
 	if *webDir != "" {
 		staticFS = os.DirFS(*webDir)
@@ -160,7 +176,7 @@ func main() {
 		log.Fatalf("listen %q: %v", *addr, err)
 	}
 
-	printBanner(ln.Addr().String(), *dbPath, authMgr, starterBounds, starterNormTag, hasStarter, *allowGuestDraw)
+	printBanner(ln.Addr().String(), *dbPath, authMgr, starterBounds, starterNormTag, hasStarter, *allowGuestDraw, *starterRefreshIdle)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -191,7 +207,7 @@ func main() {
 	}
 }
 
-func printBanner(listenAddr, dbPath string, authMgr *auth.Manager, sb coord.Bounds, starterTag string, hasStarter, allowGuestDraw bool) {
+func printBanner(listenAddr, dbPath string, authMgr *auth.Manager, sb coord.Bounds, starterTag string, hasStarter, allowGuestDraw bool, refreshIdle time.Duration) {
 	display := listenAddr
 	if after, ok := strings.CutPrefix(display, "[::]:"); ok {
 		display = "localhost:" + after
@@ -210,7 +226,7 @@ func printBanner(listenAddr, dbPath string, authMgr *auth.Manager, sb coord.Boun
 			}
 			starterDesc = fmt.Sprintf("%s [%d..%d]x[%d..%d]", locLabel, sb.MinX, sb.MaxX, sb.MinY, sb.MaxY)
 		}
-		fmt.Printf("Twitch OAuth enabled (redirect: %s, starter: %s, guest-draw: %v)\n", authMgr.RedirectURI(), starterDesc, allowGuestDraw)
+		fmt.Printf("Twitch OAuth enabled (redirect: %s, starter: %s, guest-draw: %v, refresh-idle: %s)\n", authMgr.RedirectURI(), starterDesc, allowGuestDraw, refreshIdle)
 	} else {
 		fmt.Println("Auth mode: zero-auth prototyping (set TWITCH_CLIENT_ID to enable Twitch OAuth)")
 	}

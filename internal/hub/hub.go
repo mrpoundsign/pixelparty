@@ -142,6 +142,15 @@ func WithAllowGuestDraw(allow bool) Option {
 	}
 }
 
+// WithClock overrides time.Now on the Hub for deterministic testing.
+func WithClock(fn func() time.Time) Option {
+	return func(h *Hub) {
+		if fn != nil {
+			h.nowFn = fn
+		}
+	}
+}
+
 // Hub coordinates WebSocket clients, spatial chunk subscriptions, regional chat, and presence.
 type Hub struct {
 	world  *world.World
@@ -153,6 +162,14 @@ type Hub struct {
 	hasStarterBounds bool
 	starterBounds    coord.Bounds
 	allowGuestDraw   bool
+
+	nowFn           func() time.Time
+	starterModMu    sync.Mutex
+	starterModified bool
+	starterLastMod  time.Time
+	starterStop     chan struct{}
+	starterStopOnce sync.Once
+	starterWG       sync.WaitGroup
 
 	rlCfg            ratelimit.Config
 	wsUpgradeLimiter *ratelimit.KeyedLimiter
@@ -171,6 +188,8 @@ func New(w *world.World, st *store.Store, opts ...Option) *Hub {
 		world:          w,
 		store:          st,
 		allowGuestDraw: true,
+		nowFn:          time.Now,
+		starterStop:    make(chan struct{}),
 		rlCfg:          ratelimit.DefaultConfig(),
 		clients:        make(map[*Client]struct{}),
 		chunkSubs:      make(map[coord.ChunkKey]map[*Client]struct{}),
@@ -212,6 +231,131 @@ func (c *Client) canGuestWrite() bool {
 	return c.hub.allowGuestDraw
 }
 
+func (h *Hub) now() time.Time {
+	if h.nowFn != nil {
+		return h.nowFn()
+	}
+	return time.Now()
+}
+
+func (h *Hub) noteStarterOps(ops []world.PixelOp) {
+	if !h.hasStarterBounds || len(ops) == 0 {
+		return
+	}
+	for _, op := range ops {
+		if h.starterBounds.Contains(op.X, op.Y) {
+			h.starterModMu.Lock()
+			h.starterModified = true
+			h.starterLastMod = h.now()
+			h.starterModMu.Unlock()
+			return
+		}
+	}
+}
+
+// BroadcastChunks pushes full chunk wire snapshots for the specified chunks to all subscribed clients.
+func (h *Hub) BroadcastChunks(ctx context.Context, chunks []coord.ChunkKey) {
+	for _, ck := range chunks {
+		snap, ok, err := h.world.GetChunkWire(ctx, ck)
+		if err != nil {
+			continue
+		}
+		var frame []byte
+		if !ok {
+			frame, err = protocol.EncodeChunkSparse(protocol.ChunkSparseMsg{
+				CX:      ck.CX,
+				CY:      ck.CY,
+				Version: 0,
+				Pixels:  nil,
+			})
+		} else {
+			frame, err = encodeChunkWireFrame(snap)
+		}
+		if err != nil {
+			continue
+		}
+		h.broadcastToChunks([]coord.ChunkKey{ck}, frame, nil)
+	}
+}
+
+// RefreshStarterArea clears the starter area, paints bannerOps, and broadcasts changed chunks to viewers.
+func (h *Hub) RefreshStarterArea(ctx context.Context, bannerOps []world.PixelOp) (bool, error) {
+	if !h.hasStarterBounds {
+		return false, nil
+	}
+	touched, changed, err := h.world.ResetRegion(ctx, h.starterBounds, bannerOps)
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		h.BroadcastChunks(ctx, touched)
+	}
+	return changed, nil
+}
+
+// StartStarterRefresher ensures the starter area displays the welcome banner when blank on startup and
+// automatically resets it after idleTimeout with no edits inside the starter bounds.
+func (h *Hub) StartStarterRefresher(ctx context.Context, idleTimeout, checkInterval time.Duration, bannerOps []world.PixelOp) {
+	if !h.hasStarterBounds || idleTimeout <= 0 {
+		return
+	}
+	if checkInterval <= 0 {
+		checkInterval = 30 * time.Second
+	}
+
+	nonWhite, latestUpdatedAt, err := h.world.RegionStats(ctx, h.starterBounds)
+	if err == nil && nonWhite == 0 {
+		if _, resetErr := h.RefreshStarterArea(ctx, bannerOps); resetErr != nil {
+			log.Printf("initial starter banner paint error: %v", resetErr)
+		}
+	} else if err == nil {
+		h.starterModMu.Lock()
+		h.starterModified = true
+		if latestUpdatedAt > 0 {
+			h.starterLastMod = time.Unix(latestUpdatedAt, 0)
+		} else {
+			h.starterLastMod = h.now()
+		}
+		h.starterModMu.Unlock()
+	} else {
+		log.Printf("starter region stats check error: %v", err)
+	}
+
+	h.starterWG.Go(func() {
+		ticker := time.NewTicker(checkInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-h.starterStop:
+				return
+			case <-ticker.C:
+				h.starterModMu.Lock()
+				due := h.starterModified && h.now().Sub(h.starterLastMod) >= idleTimeout
+				modSnapshot := h.starterLastMod
+				h.starterModMu.Unlock()
+				if !due {
+					continue
+				}
+				changed, refreshErr := h.RefreshStarterArea(ctx, bannerOps)
+				if refreshErr != nil {
+					log.Printf("starter area refresh error: %v", refreshErr)
+					continue
+				}
+				h.starterModMu.Lock()
+				if h.starterLastMod.Equal(modSnapshot) {
+					h.starterModified = false
+				}
+				h.starterModMu.Unlock()
+				if changed {
+					log.Printf("Refreshed starter area welcome banner after %s idle", idleTimeout)
+				}
+			}
+		}
+	})
+}
+
 func (h *Hub) BroadcastClaimsChanged() {
 	frame := protocol.EncodeClaimsChanged()
 	h.mu.RLock()
@@ -239,6 +383,11 @@ func (h *Hub) OnlineCount() int {
 }
 
 func (h *Hub) Shutdown() {
+	h.starterStopOnce.Do(func() {
+		close(h.starterStop)
+	})
+	h.starterWG.Wait()
+
 	h.mu.RLock()
 	list := make([]*Client, 0, len(h.clients))
 	for c := range h.clients {
@@ -1225,6 +1374,7 @@ func (c *Client) handlePixelBatch(ctx context.Context, data []byte) {
 		c.sendError("failed to apply pixels")
 		return
 	}
+	c.hub.noteStarterOps(ops)
 
 	frame, err := protocol.EncodePixelBatchBroadcast(msg)
 	if err != nil {
@@ -1313,6 +1463,7 @@ func (c *Client) handleShape(ctx context.Context, data []byte) {
 		c.sendError("failed to apply shape")
 		return
 	}
+	c.hub.noteStarterOps(ops)
 
 	frame, err := protocol.EncodeShapeBroadcast(msg)
 	if err != nil {
@@ -1409,6 +1560,7 @@ func (c *Client) handleStroke(ctx context.Context, data []byte) {
 		c.sendError("failed to apply stroke")
 		return
 	}
+	c.hub.noteStarterOps(ops)
 
 	frame, err := protocol.EncodeStrokeBroadcast(msg)
 	if err != nil {

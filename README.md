@@ -70,3 +70,4 @@ Flags:
 - `-starter-size 1024` (`PIXELPARTY_STARTER_SIZE`) — Guest starter area size when Twitch auth is active (`0` = unrestricted); the starter area cannot be claimed
 - `-starter-tag welcome` (`PIXELPARTY_STARTER_TAG`) — Hashtag bookmark to center the starter area on (empty = origin `(0, 0)`)
 - `-allow-guest-draw=true` (`PIXELPARTY_ALLOW_GUEST_DRAW`) — Allow unauthenticated guests to draw and chat inside the starter area when Twitch auth is active (guests can view any linked coordinates read-only)
+- `-starter-refresh-idle 30m` (`PIXELPARTY_STARTER_REFRESH_IDLE`) — Reset the starter area to the `"WELCOME TO PIXELPARTY!"` banner + logo after this duration with no edits inside it (`0` = disabled)

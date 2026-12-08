@@ -273,3 +273,79 @@ func TestLegacyRGBAPNGBackwardCompatibilityAndConcurrentStress(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestResetRegionAndRegionStats(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "reset.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	w := New(st, 64, time.Hour)
+	defer func() { _ = w.Close(context.Background()) }()
+
+	// Span chunk boundary (-1..256) x (200..300) non-aligned.
+	bounds := coord.Bounds{MinX: 250, MinY: 250, MaxX: 265, MaxY: 265}
+
+	nonWhite, _, err := w.RegionStats(ctx, bounds)
+	if err != nil || nonWhite != 0 {
+		t.Fatalf("empty RegionStats = (%d, %v), want 0", nonWhite, err)
+	}
+
+	// Paint both inside and immediately outside the region.
+	if _, err := w.ApplyPixels(ctx, []PixelOp{
+		{X: 249, Y: 255, R: 1, G: 2, B: 3},     // outside left
+		{X: 266, Y: 255, R: 4, G: 5, B: 6},     // outside right
+		{X: 255, Y: 249, R: 7, G: 8, B: 9},     // outside top
+		{X: 255, Y: 266, R: 10, G: 11, B: 12},  // outside bottom
+		{X: 252, Y: 252, R: 200, G: 10, B: 10}, // inside chunk (0,0) -> should be cleared
+		{X: 260, Y: 260, R: 210, G: 20, B: 20}, // inside chunk (1,1) -> should be cleared
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nonWhite, updatedAt, err := w.RegionStats(ctx, bounds)
+	if err != nil || nonWhite != 2 || updatedAt == 0 {
+		t.Fatalf("dirty RegionStats = (%d, %d, %v), want nonWhite=2", nonWhite, updatedAt, err)
+	}
+
+	bannerOps := []PixelOp{
+		{X: 254, Y: 254, R: 25, G: 150, B: 220},
+		{X: 258, Y: 258, R: 230, G: 60, B: 90},
+	}
+	touched, changed, err := w.ResetRegion(ctx, bounds, bannerOps)
+	if err != nil || !changed || len(touched) == 0 {
+		t.Fatalf("ResetRegion = (%v, %v, %v), want changed=true", touched, changed, err)
+	}
+
+	// Idempotent second reset returns changed=false.
+	touched2, changed2, err := w.ResetRegion(ctx, bounds, bannerOps)
+	if err != nil || changed2 || len(touched2) != 0 {
+		t.Fatalf("second ResetRegion = (%v, %v, %v), want changed=false", touched2, changed2, err)
+	}
+
+	// Verify inside old scribbles are white, banner pixels are present, and outside pixels survived.
+	exp, err := w.ExportPNG(ctx, 249, 249, 18, 18)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(exp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPx := func(wx, wy int, want color.RGBA, label string) {
+		got := color.RGBAModel.Convert(img.At(wx-249, wy-249)).(color.RGBA)
+		if got != want {
+			t.Fatalf("%s at (%d,%d) = %+v, want %+v", label, wx, wy, got, want)
+		}
+	}
+	checkPx(249, 255, color.RGBA{1, 2, 3, 255}, "outside left")
+	checkPx(266, 255, color.RGBA{4, 5, 6, 255}, "outside right")
+	checkPx(255, 249, color.RGBA{7, 8, 9, 255}, "outside top")
+	checkPx(255, 266, color.RGBA{10, 11, 12, 255}, "outside bottom")
+	checkPx(252, 252, color.RGBA{255, 255, 255, 255}, "cleared inside 1")
+	checkPx(260, 260, color.RGBA{255, 255, 255, 255}, "cleared inside 2")
+	checkPx(254, 254, color.RGBA{25, 150, 220, 255}, "banner 1")
+	checkPx(258, 258, color.RGBA{230, 60, 90, 255}, "banner 2")
+}

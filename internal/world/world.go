@@ -965,6 +965,294 @@ func (w *World) ApplyPixels(ctx context.Context, ops []PixelOp) ([]coord.ChunkKe
 	return order, nil
 }
 
+func boundsToChunkKeys(b coord.Bounds) []coord.ChunkKey {
+	minCX := coord.ChunkOf(b.MinX)
+	maxCX := coord.ChunkOf(b.MaxX)
+	minCY := coord.ChunkOf(b.MinY)
+	maxCY := coord.ChunkOf(b.MaxY)
+	keys := make([]coord.ChunkKey, 0, (maxCX-minCX+1)*(maxCY-minCY+1))
+	for cy := minCY; cy <= maxCY; cy++ {
+		for cx := minCX; cx <= maxCX; cx++ {
+			keys = append(keys, coord.ChunkKey{CX: cx, CY: cy})
+		}
+	}
+	return keys
+}
+
+func chunkIntersection(key coord.ChunkKey, b coord.Bounds) (lx0, ly0, lx1, ly1 int, ok bool) {
+	cMinX := coord.ChunkOrigin(key.CX)
+	cMaxX := cMinX + coord.ChunkSize - 1
+	cMinY := coord.ChunkOrigin(key.CY)
+	cMaxY := cMinY + coord.ChunkSize - 1
+
+	ix0 := max(b.MinX, cMinX)
+	ix1 := min(b.MaxX, cMaxX)
+	iy0 := max(b.MinY, cMinY)
+	iy1 := min(b.MaxY, cMaxY)
+	if ix0 > ix1 || iy0 > iy1 {
+		return 0, 0, 0, 0, false
+	}
+	return int(ix0 - cMinX), int(iy0 - cMinY), int(ix1 - cMinX), int(iy1 - cMinY), true
+}
+
+func (e *chunkEntry) applyNonWhiteLocked(pos uint16, col [3]uint8) {
+	if e.sparse != nil {
+		if _, existed := e.sparse[pos]; !existed {
+			e.nonWhite++
+		}
+		e.sparse[pos] = col
+		if e.nonWhite > SparseRAMThreshold {
+			e.promoteToDenseLocked()
+		}
+		return
+	}
+	lx := int(pos & 0xff)
+	ly := int(pos >> 8)
+	off := (ly*coord.ChunkSize + lx) * 3
+	if e.rgb[off] == 255 && e.rgb[off+1] == 255 && e.rgb[off+2] == 255 {
+		e.nonWhite++
+	}
+	e.rgb[off] = col[0]
+	e.rgb[off+1] = col[1]
+	e.rgb[off+2] = col[2]
+}
+
+func chunkRegionMatches(sparse map[uint16][3]uint8, rgb []byte, lx0, ly0, lx1, ly1 int, desired map[uint16][3]uint8) bool {
+	if sparse == nil && rgb == nil {
+		return len(desired) == 0
+	}
+	if sparse != nil {
+		inRegion := 0
+		for pos := range sparse {
+			lx := int(pos & 0xff)
+			ly := int(pos >> 8)
+			if lx >= lx0 && lx <= lx1 && ly >= ly0 && ly <= ly1 {
+				inRegion++
+			}
+		}
+		if inRegion != len(desired) {
+			return false
+		}
+		for pos, want := range desired {
+			got, ok := sparse[pos]
+			if !ok || got != want {
+				return false
+			}
+		}
+		return true
+	}
+	for ly := ly0; ly <= ly1; ly++ {
+		for lx := lx0; lx <= lx1; lx++ {
+			off := (ly*coord.ChunkSize + lx) * 3
+			r, g, b := rgb[off], rgb[off+1], rgb[off+2]
+			isWhite := r == 255 && g == 255 && b == 255
+			want, hasWant := desired[uint16(ly)<<8|uint16(lx)]
+			if !hasWant {
+				if !isWhite {
+					return false
+				}
+				continue
+			}
+			if isWhite || r != want[0] || g != want[1] || b != want[2] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func countNonWhiteInRegion(sparse map[uint16][3]uint8, rgb []byte, lx0, ly0, lx1, ly1 int) int {
+	if sparse != nil {
+		n := 0
+		for pos := range sparse {
+			lx := int(pos & 0xff)
+			ly := int(pos >> 8)
+			if lx >= lx0 && lx <= lx1 && ly >= ly0 && ly <= ly1 {
+				n++
+			}
+		}
+		return n
+	}
+	if rgb == nil {
+		return 0
+	}
+	n := 0
+	for ly := ly0; ly <= ly1; ly++ {
+		for lx := lx0; lx <= lx1; lx++ {
+			off := (ly*coord.ChunkSize + lx) * 3
+			if rgb[off] != 255 || rgb[off+1] != 255 || rgb[off+2] != 255 {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// RegionStats counts non-white pixels strictly inside b and returns the latest modification Unix timestamp
+// across persisted and live cached chunks intersecting b.
+func (w *World) RegionStats(ctx context.Context, b coord.Bounds) (nonWhite int, latestUpdatedAt int64, err error) {
+	if b.MinX > b.MaxX || b.MinY > b.MaxY || !coord.InWorldBounds(b.MinX) || !coord.InWorldBounds(b.MaxX) || !coord.InWorldBounds(b.MinY) || !coord.InWorldBounds(b.MaxY) {
+		return 0, 0, ErrOutOfWorldBounds
+	}
+
+	keys := boundsToChunkKeys(b)
+	if w.store != nil {
+		minCX, maxCX := coord.ChunkOf(b.MinX), coord.ChunkOf(b.MaxX)
+		minCY, maxCY := coord.ChunkOf(b.MinY), coord.ChunkOf(b.MaxY)
+		recs, dbErr := w.store.GetChunksInRange(ctx, minCX, minCY, maxCX, maxCY)
+		if dbErr != nil {
+			return 0, 0, dbErr
+		}
+		for _, rec := range recs {
+			if rec.UpdatedAt > latestUpdatedAt {
+				latestUpdatedAt = rec.UpdatedAt
+			}
+		}
+	}
+
+	if _, loadErr := w.loadChunksForKeys(ctx, keys); loadErr != nil {
+		return 0, 0, loadErr
+	}
+
+	w.mu.Lock()
+	for _, key := range keys {
+		lx0, ly0, lx1, ly1, ok := chunkIntersection(key, b)
+		if !ok {
+			continue
+		}
+		if e, exists := w.cache[key]; exists {
+			nonWhite += countNonWhiteInRegion(e.sparse, e.rgb, lx0, ly0, lx1, ly1)
+			if !e.lastDirtyAt.IsZero() && e.lastDirtyAt.Unix() > latestUpdatedAt {
+				latestUpdatedAt = e.lastDirtyAt.Unix()
+			}
+		} else if snap, inFlush := w.flushing[key]; inFlush {
+			nonWhite += countNonWhiteInRegion(snap.sparse, snap.rgb, lx0, ly0, lx1, ly1)
+		}
+	}
+	w.mu.Unlock()
+	return nonWhite, latestUpdatedAt, nil
+}
+
+// ResetRegion clears all pixels strictly inside b to white and paints ops, preserving any pixels outside b
+// in overlapping boundary chunks. Returns the modified chunk keys and whether any chunk changed.
+func (w *World) ResetRegion(ctx context.Context, b coord.Bounds, ops []PixelOp) ([]coord.ChunkKey, bool, error) {
+	if b.MinX > b.MaxX || b.MinY > b.MaxY || !coord.InWorldBounds(b.MinX) || !coord.InWorldBounds(b.MaxX) || !coord.InWorldBounds(b.MinY) || !coord.InWorldBounds(b.MaxY) {
+		return nil, false, ErrOutOfWorldBounds
+	}
+
+	desiredByChunk := make(map[coord.ChunkKey]map[uint16][3]uint8, 4)
+	for _, op := range ops {
+		if !coord.InWorldBounds(op.X) || !coord.InWorldBounds(op.Y) {
+			return nil, false, ErrOutOfWorldBounds
+		}
+		if !b.Contains(op.X, op.Y) {
+			return nil, false, ErrOutOfWorldBounds
+		}
+		if op.R == 255 && op.G == 255 && op.B == 255 {
+			continue
+		}
+		key := coord.ChunkKey{CX: coord.ChunkOf(op.X), CY: coord.ChunkOf(op.Y)}
+		m := desiredByChunk[key]
+		if m == nil {
+			m = make(map[uint16][3]uint8)
+			desiredByChunk[key] = m
+		}
+		pos := uint16(coord.LocalOf(op.Y))<<8 | uint16(coord.LocalOf(op.X))
+		m[pos] = [3]uint8{op.R, op.G, op.B}
+	}
+
+	keys := boundsToChunkKeys(b)
+	if _, err := w.loadChunksForKeys(ctx, keys); err != nil {
+		return nil, false, err
+	}
+
+	now := time.Now()
+	var touched []coord.ChunkKey
+	var allEvicted []*chunkPixelCopy
+
+	w.mu.Lock()
+	for _, key := range keys {
+		lx0, ly0, lx1, ly1, ok := chunkIntersection(key, b)
+		if !ok {
+			continue
+		}
+		desired := desiredByChunk[key]
+		entry, inCache := w.cache[key]
+		if !inCache {
+			if snap, inFlush := w.flushing[key]; inFlush {
+				var evicted []*chunkPixelCopy
+				entry, evicted = w.putCacheLocked(entryFromSnapshot(snap))
+				allEvicted = append(allEvicted, evicted...)
+			}
+		}
+		if entry == nil && len(desired) == 0 {
+			continue
+		}
+		if entry != nil && chunkRegionMatches(entry.sparse, entry.rgb, lx0, ly0, lx1, ly1, desired) {
+			continue
+		}
+
+		if entry == nil {
+			entry = &chunkEntry{
+				key:          key,
+				sparse:       make(map[uint16][3]uint8, len(desired)),
+				dirty:        true,
+				firstDirtyAt: now,
+				lastDirtyAt:  now,
+			}
+			var evicted []*chunkPixelCopy
+			entry, evicted = w.putCacheLocked(entry)
+			allEvicted = append(allEvicted, evicted...)
+		} else {
+			w.lru.MoveToFront(entry.elem)
+		}
+
+		// Clear only pixels strictly inside b so perimeter pixels outside b remain intact.
+		if entry.sparse != nil {
+			for pos := range entry.sparse {
+				lx := int(pos & 0xff)
+				ly := int(pos >> 8)
+				if lx >= lx0 && lx <= lx1 && ly >= ly0 && ly <= ly1 {
+					delete(entry.sparse, pos)
+					entry.nonWhite--
+				}
+			}
+		} else {
+			for ly := ly0; ly <= ly1; ly++ {
+				for lx := lx0; lx <= lx1; lx++ {
+					off := (ly*coord.ChunkSize + lx) * 3
+					if entry.rgb[off] != 255 || entry.rgb[off+1] != 255 || entry.rgb[off+2] != 255 {
+						entry.rgb[off] = 255
+						entry.rgb[off+1] = 255
+						entry.rgb[off+2] = 255
+						entry.nonWhite--
+					}
+				}
+			}
+		}
+
+		for pos, col := range desired {
+			entry.applyNonWhiteLocked(pos, col)
+		}
+
+		entry.version++
+		entry.dirty = true
+		if entry.firstDirtyAt.IsZero() {
+			entry.firstDirtyAt = now
+		}
+		entry.lastDirtyAt = now
+		entry.cachedPNG = nil
+		entry.cachedSparse = nil
+		touched = append(touched, key)
+	}
+	w.mu.Unlock()
+
+	if err := w.persistSnapshots(ctx, allEvicted); err != nil {
+		return nil, false, err
+	}
+	return touched, len(touched) > 0, nil
+}
+
 func (w *World) buildWireSnapshot(snap *chunkPixelCopy) (ChunkWireSnapshot, error) {
 	if snap.nonWhite <= SparseBlobThreshold {
 		return ChunkWireSnapshot{

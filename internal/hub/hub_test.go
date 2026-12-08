@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1092,5 +1093,154 @@ func TestPublicEditBlocksUnauthenticatedGuest(t *testing.T) {
 	}
 	if px := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA); px != (color.RGBA{12, 34, 56, 255}) {
 		t.Fatalf("pixel (10,10) = %+v, want (12,34,56)", px)
+	}
+}
+
+func TestStarterIdleAutoRefresh(t *testing.T) {
+	ctx := t.Context()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "hub-refresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var fakeUnix atomic.Int64
+	fakeUnix.Store(1_700_000_000)
+	clock := func() time.Time { return time.Unix(fakeUnix.Load(), 0) }
+
+	am := auth.New(st, auth.Config{
+		ClientID: "cid",
+		BaseURL:  "http://localhost:8080",
+		Now:      clock,
+	})
+	sb, ok := coord.StarterBounds(32) // [-16..15] x [-16..15]
+	if !ok {
+		t.Fatal("StarterBounds(32) failed")
+	}
+
+	bannerOps := []world.PixelOp{
+		{X: 0, Y: 0, R: 239, G: 68, B: 68},
+		{X: 1, Y: 0, R: 59, G: 130, B: 246},
+	}
+
+	w := world.New(st, 64, time.Hour)
+	defer func() { _ = w.Close(context.Background()) }()
+	h := New(
+		w, st,
+		WithAuth(am),
+		WithStarterBounds(sb),
+		WithAllowGuestDraw(true),
+		WithClock(clock),
+		WithRateLimits(ratelimit.DisabledConfig()),
+	)
+	defer h.Shutdown()
+
+	h.StartStarterRefresher(ctx, 30*time.Minute, 10*time.Millisecond, bannerOps)
+
+	// Startup paints the welcome banner onto a blank starter area.
+	exp0, err := w.ExportPNG(ctx, 0, 0, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img0, err := png.Decode(bytes.NewReader(exp0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := color.RGBAModel.Convert(img0.At(0, 0)).(color.RGBA); got != (color.RGBA{239, 68, 68, 255}) {
+		t.Fatalf("initial welcome pixel (0,0) = %+v, want red banner pixel", got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleWS))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+
+	guest, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = guest.CloseNow() }()
+	readFrameTimeout(t, guest, 2*time.Second) // OpWelcome
+	sendFrame(t, guest, protocol.EncodeViewport(protocol.ViewportMsg{CamX: -16, CamY: -16, ViewW: 48, ViewH: 48}))
+	waitForOp(t, guest, protocol.OpChatHistory, 2*time.Second)
+
+	// Paint an outside-starter pixel directly so we verify it is never cleared by starter refresh.
+	if _, err := w.ApplyPixels(ctx, []world.PixelOp{{X: 20, Y: 20, R: 9, G: 88, B: 77}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Guest paints a scribble inside starter bounds at (5, 5).
+	pb1, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  5,
+		BaseY:  5,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 1, G: 2, B: 3}},
+	})
+	sendFrame(t, guest, pb1)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		nw, _, _ := w.RegionStats(ctx, coord.Bounds{MinX: 5, MinY: 5, MaxX: 5, MaxY: 5})
+		if nw == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Advance 20 minutes -> still within 30m idle window; scribble must remain.
+	fakeUnix.Add(20 * 60)
+	time.Sleep(40 * time.Millisecond)
+	nw20, _, err := w.RegionStats(ctx, coord.Bounds{MinX: 5, MinY: 5, MaxX: 5, MaxY: 5})
+	if err != nil || nw20 != 1 {
+		t.Fatalf("scribble refreshed too early at 20m: nonWhite=%d err=%v", nw20, err)
+	}
+
+	// Another edit resets the 30m idle timer.
+	pb2, _ := protocol.EncodePixelBatch(protocol.PixelBatchMsg{
+		BaseX:  6,
+		BaseY:  6,
+		Pixels: []protocol.PixelDelta{{DX: 0, DY: 0, R: 4, G: 5, B: 6}},
+	})
+	sendFrame(t, guest, pb2)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		nw, _, _ := w.RegionStats(ctx, coord.Bounds{MinX: 6, MinY: 6, MaxX: 6, MaxY: 6})
+		if nw == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Advance 20 more minutes (only 20m since second edit) -> must still not refresh.
+	fakeUnix.Add(20 * 60)
+	time.Sleep(40 * time.Millisecond)
+	nw40, _, err := w.RegionStats(ctx, coord.Bounds{MinX: 6, MinY: 6, MaxX: 6, MaxY: 6})
+	if err != nil || nw40 != 1 {
+		t.Fatalf("second scribble refreshed too early: nonWhite=%d err=%v", nw40, err)
+	}
+
+	// Advance 11 more minutes (31m idle since second edit) -> starter refresh clears scribbles, restores banner,
+	// broadcasts chunk update to connected viewer, and preserves outside pixel (20, 20).
+	fakeUnix.Add(11 * 60)
+	waitForOp(t, guest, protocol.OpChunkSparse, 2*time.Second)
+
+	expAfter, err := w.ExportPNG(ctx, 0, 0, 22, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgAfter, err := png.Decode(bytes.NewReader(expAfter))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := color.RGBAModel.Convert(imgAfter.At(0, 0)).(color.RGBA); got != (color.RGBA{239, 68, 68, 255}) {
+		t.Fatalf("refreshed welcome pixel (0,0) = %+v, want red banner pixel", got)
+	}
+	if got := color.RGBAModel.Convert(imgAfter.At(5, 5)).(color.RGBA); got != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("scribble pixel (5,5) not cleared: %+v", got)
+	}
+	if got := color.RGBAModel.Convert(imgAfter.At(20, 20)).(color.RGBA); got != (color.RGBA{9, 88, 77, 255}) {
+		t.Fatalf("outside pixel (20,20) mutated: %+v", got)
 	}
 }

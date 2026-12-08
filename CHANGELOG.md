@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **30-Minute `#welcome` Starter Area Auto-Refresh**: Clears the starter area after 30 minutes of inactivity (`-starter-refresh-idle` / `PIXELPARTY_STARTER_REFRESH_IDLE`, default `30m`), paints a centered pixel-art `"WELCOME TO PIXELPARTY!"` banner with the PixelParty logo, and broadcasts the refreshed chunks live to connected viewers.
+
 ## v0.1.0 — 2026-12-07
 
 ### Added
