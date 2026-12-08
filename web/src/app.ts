@@ -1744,6 +1744,7 @@ function renderOverlay(): void {
         const seen = new Set<string>();
         for (const [bx, by] of basePts) {
           for (const [mx, my] of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+            if (!isInsideSelection(mx, my)) continue;
             const k = `${mx},${my}`;
             if (seen.has(k)) continue;
             seen.add(k);
@@ -1832,7 +1833,7 @@ function renderOverlay(): void {
     if (!state.dragging && (state.tool === 'pencil' || state.tool === 'eraser' || state.tool === 'shade' || state.tool === 'fill')) {
       const hoverPts = state.tool === 'fill' ? ([[state.hoverWX, state.hoverWY]] as const) : brushDisk(state.hoverWX, state.hoverWY, state.brushSize);
       const [ax, ay] = effectiveSymAxis();
-      overlayCtx.strokeStyle =
+      const activeStroke =
         state.tool === 'eraser'
           ? 'rgba(239,68,68,0.85)'
           : state.tool === 'shade'
@@ -1841,6 +1842,7 @@ function renderOverlay(): void {
       overlayCtx.lineWidth = 1;
       for (const [bx, by] of hoverPts) {
         for (const [px, py] of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+          overlayCtx.strokeStyle = isInsideSelection(px, py) ? activeStroke : 'rgba(148, 163, 184, 0.3)';
           const r = worldToScreenRect(px, py);
           overlayCtx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(1, z - 1), Math.max(1, z - 1));
         }
@@ -2513,11 +2515,18 @@ function canEditLivePoints(pts: readonly PointTuple[]): boolean {
   return true;
 }
 
+function isInsideSelection(wx: bigint, wy: bigint): boolean {
+  const sel = state.selection;
+  if (!sel) return true;
+  return wx >= sel.x && wx < sel.x + BigInt(sel.w) && wy >= sel.y && wy < sel.y + BigInt(sel.h);
+}
+
 function shouldUseCustomStrokePath(): boolean {
   return (
     activeLayerId !== 'live' ||
     state.ditherMode !== 'solid' ||
     state.symmetryMode !== 'off' ||
+    state.selection !== null ||
     (state.pixelPerfect && state.brushSize === 1 && state.tool === 'pencil')
   );
 }
@@ -2540,9 +2549,11 @@ function applyBrushPointCustom(
   const targets: PointTuple[] = [];
   for (const [bx, by] of baseDisk) {
     for (const pt of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+      if (!isInsideSelection(pt[0], pt[1])) continue;
       targets.push(pt);
     }
   }
+  if (targets.length === 0) return true;
 
   if (layer) {
     if (layer.locked) return false;
@@ -2580,6 +2591,7 @@ function applyBrushPointCustom(
 function revertPixelPerfectCenter(cx: bigint, cy: bigint, layer: DraftLayerData | null): void {
   const [ax, ay] = effectiveSymAxis();
   for (const [px, py] of expandSymmetryPoints(cx, cy, state.symmetryMode, ax, ay)) {
+    if (!isInsideSelection(px, py)) continue;
     const k = `${px},${py}`;
     if (!strokeOriginalPixels.has(k)) continue;
     const orig = strokeOriginalPixels.get(k) ?? null;
@@ -2713,6 +2725,7 @@ function applyShadeSegment(x0: bigint, y0: bigint, x1: bigint, y1: bigint): void
   const expanded: PointTuple[] = [];
   for (const [bx, by] of pts) {
     for (const pt of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+      if (!isInsideSelection(pt[0], pt[1])) continue;
       const k = `${pt[0]},${pt[1]}`;
       if (shadedThisStroke.has(k)) continue;
       shadedThisStroke.add(k);
@@ -2725,15 +2738,17 @@ function applyShadeSegment(x0: bigint, y0: bigint, x1: bigint, y1: bigint): void
 
   for (const [px, py] of expanded) {
     if (layer) {
-      const cur = getLayerPixel(layer, px, py);
-      if (!cur) continue;
-      const next = shadeColor(cur, mode, state.shadeHueShift);
+      const existing = getLayerPixel(layer, px, py);
+      const base = existing ?? readCompositeRGB(px, py);
+      const next = shadeColor(base, mode, state.shadeHueShift);
+      if (colorsEqual(base, next)) continue;
       setLayerPixel(layer, px, py, next);
       markLayerChunkDirty(layer.id, chunkOf(px), chunkOf(py));
-      editHistory.record(px, py, cur, next);
+      editHistory.record(px, py, existing, next);
     } else {
       const cur = readPixelFromChunk(px, py);
       const next = shadeColor(cur, mode, state.shadeHueShift);
+      if (colorsEqual(cur, next)) continue;
       setPixelInChunk(px, py, next.r, next.g, next.b);
       editHistory.record(px, py, cur, next);
       customBatchPixels.set(`${px},${py}`, { x: px, y: py, r: next.r, g: next.g, b: next.b });
@@ -2791,6 +2806,10 @@ function performBucketFill(wx: bigint, wy: bigint): void {
     notifyGuestBlocked('Sign in with Twitch to draw');
     return;
   }
+  if (state.selection !== null && !isInsideSelection(wx, wy)) {
+    showToast('Click inside the selection to fill (Esc clears selection)');
+    return;
+  }
 
   const [ax, ay] = effectiveSymAxis();
   const seeds = expandSymmetryPoints(wx, wy, state.symmetryMode, ax, ay);
@@ -2798,6 +2817,7 @@ function performBucketFill(wx: bigint, wy: bigint): void {
   const seen = new Set<string>();
 
   for (const [sx, sy] of seeds) {
+    if (state.selection !== null && !isInsideSelection(sx, sy)) continue;
     const { bounds, source } = resolveFillBounds(sx, sy);
     const maxPixels = source === 'selection' ? 65_536 : MAX_FLOOD_FILL_PIXELS;
     const target = layer ? getLayerPixel(layer, sx, sy) : readPixelFromChunk(sx, sy);
@@ -3342,7 +3362,11 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
       }
       try {
         const basePts = rasterizeShape(toolId, state.dragStartWX, state.dragStartWY, ex, ey, state.brushSize);
-        const useCustom = layer !== null || state.ditherMode !== 'solid' || state.symmetryMode !== 'off';
+        const useCustom =
+          layer !== null ||
+          state.ditherMode !== 'solid' ||
+          state.symmetryMode !== 'off' ||
+          state.selection !== null;
 
         if (!useCustom) {
           if (!canEditLivePoints(basePts)) {
@@ -3369,6 +3393,7 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
           const liveCheck: PointTuple[] = [];
           for (const [bx, by] of basePts) {
             for (const [px, py] of expandSymmetryPoints(bx, by, state.symmetryMode, ax, ay)) {
+              if (!isInsideSelection(px, py)) continue;
               const k = `${px},${py}`;
               if (seen.has(k)) continue;
               seen.add(k);
@@ -3533,7 +3558,7 @@ function updateClipboardUI(): void {
     clipboardStatus.textContent = `Stamp ${clipboard.w}×${clipboard.h} · Click to stamp`;
   } else if (state.selection) {
     const clipInfo = clipboard ? ` · Clip ${clipboard.w}×${clipboard.h}` : '';
-    clipboardStatus.textContent = `Sel ${state.selection.w}×${state.selection.h}${clipInfo}`;
+    clipboardStatus.textContent = `Sel ${state.selection.w}×${state.selection.h} (masked · Esc clears)${clipInfo}`;
   } else if (clipboard) {
     clipboardStatus.textContent = `Clip ${clipboard.w}×${clipboard.h}`;
   } else {
@@ -4178,6 +4203,10 @@ optPixelPerfect.addEventListener('change', () => {
 
 optShadeDarken.addEventListener('change', () => {
   state.shadeDarken = optShadeDarken.checked;
+  if (state.tool !== 'shade') {
+    selectTool('shade');
+  }
+  showToast(state.shadeDarken ? 'Shade brush: Darken' : 'Shade brush: Lighten');
 });
 optShadeHueShift.addEventListener('change', () => {
   state.shadeHueShift = optShadeHueShift.checked;

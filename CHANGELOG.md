@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Selection Paint Masking & Shade Brush Precision**: Active marquee selections (`S`) now clip Pencil, Eraser, Shade, Shapes, and Bucket Fill strictly inside the selected rectangle; the Shade (`D`) cursor uses a centered crosshair with a smaller half-shaded badge, auto-activates when toggling `Shade: Darken`, and samples underlying composite artwork when shading on draft layers.
+
 ## v0.2.0 — 2026-12-08
 
 ### Added
