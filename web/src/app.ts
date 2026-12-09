@@ -98,7 +98,10 @@ import {
   ditherColorAt,
   isPixelPerfectCorner,
   expandSymmetryPoints,
+  defaultSymmetryCenter,
+  ensureSymmetryAxisInView,
   shadeColor,
+  blendRGB,
   floodFillBounded,
   colorsEqual,
   computeOutlinePoints,
@@ -165,6 +168,7 @@ interface AppState {
   tool: ToolName;
   previousTool: Exclude<ToolName, 'paste'>;
   brushSize: number;
+  brushOpacity: number;
   rgb: RGB;
   secondaryRgb: RGB;
   activeColorSlot: 'primary' | 'secondary';
@@ -306,6 +310,8 @@ const chatRegionLabel = byId<HTMLSpanElement>('chat-region-label');
 
 const colorPicker = byId<HTMLInputElement>('color-picker');
 const colorHex = byId<HTMLInputElement>('color-hex');
+const brushOpacityInput = byId<HTMLInputElement>('brush-opacity');
+const brushOpacityVal = byId<HTMLSpanElement>('brush-opacity-val');
 const paletteGrid = byId<HTMLDivElement>('palette-swatches');
 const optFill = byId<HTMLInputElement>('opt-fill');
 const optGrid = byId<HTMLInputElement>('opt-grid');
@@ -472,6 +478,7 @@ const state: AppState = {
   tool: 'pencil',
   previousTool: 'pencil',
   brushSize: 1,
+  brushOpacity: 1,
   rgb: { r: 30, g: 41, b: 59 },
   secondaryRgb: { r: 255, g: 255, b: 255 },
   activeColorSlot: 'primary',
@@ -550,6 +557,7 @@ let refOrigY = 0n;
 let shadedThisStroke = new Set<string>();
 let activePixelPerfectTrail: PointTuple[] = [];
 let strokeOriginalPixels = new Map<string, RGB | null>();
+let strokeBlendBasePixels = new Map<string, RGB>();
 
 let liveCommitCancelFn: (() => void) | null = null;
 type SymAxisHit = '' | 'sym-x' | 'sym-y' | 'sym-xy';
@@ -792,9 +800,15 @@ function syncColorControlsUI(): void {
   colorPicker.value = activeHex;
   colorHex.value = activeHex;
   canvasColorSwatch.style.backgroundColor = primHex;
+  canvasColorSwatch.style.opacity = String(Math.max(0.2, state.brushOpacity));
   canvasColorSecSwatch.style.backgroundColor = secHex;
   slotPrimaryChip.style.backgroundColor = primHex;
+  slotPrimaryChip.style.opacity = String(Math.max(0.2, state.brushOpacity));
   slotSecondaryChip.style.backgroundColor = secHex;
+  const opacityPct = Math.round(state.brushOpacity * 100);
+  brushOpacityInput.value = String(opacityPct);
+  brushOpacityVal.textContent = `${opacityPct}%`;
+  syncRangeSlider(brushOpacityInput, '%');
 
   const primActive = state.activeColorSlot === 'primary';
   btnSlotPrimary.classList.toggle('is-active', primActive);
@@ -987,9 +1001,34 @@ function updateViewportDimensions(): void {
   scheduleViewportSync();
 }
 
+function currentViewportBounds(): WorldBounds {
+  return {
+    minX: state.camX,
+    maxX: state.camX + BigInt(Math.max(0, state.viewW - 1)),
+    minY: state.camY,
+    maxY: state.camY + BigInt(Math.max(0, state.viewH - 1)),
+  };
+}
+
 function centerCameraOn(wx: bigint, wy: bigint, syncNow = true): void {
   state.camX = clampCamX(wx - BigInt(Math.floor(state.viewW / 2)));
   state.camY = clampCamY(wy - BigInt(Math.floor(state.viewH / 2)));
+  if (state.symAxisPlaced) {
+    const vb = currentViewportBounds();
+    const inView =
+      state.symmetryAxisX >= vb.minX &&
+      state.symmetryAxisX <= vb.maxX &&
+      state.symmetryAxisY >= vb.minY &&
+      state.symmetryAxisY <= vb.maxY;
+    if (!inView) {
+      if (state.symmetryMode !== 'off') {
+        state.symmetryAxisX = wx;
+        state.symmetryAxisY = wy;
+      } else {
+        state.symAxisPlaced = false;
+      }
+    }
+  }
   state.hoverWX = wx;
   state.hoverWY = wy;
   updateTelemetry();
@@ -1133,35 +1172,15 @@ function getActiveDraftLayer(): DraftLayerData | null {
 
 function effectiveSymAxis(): readonly [bigint, bigint] {
   if (state.symAxisPlaced) return [state.symmetryAxisX, state.symmetryAxisY];
-  if (ownedClaim) {
-    return claimCenter(ownedClaim);
-  }
-  return [
-    state.camX + BigInt(Math.floor(state.viewW / 2)),
-    state.camY + BigInt(Math.floor(state.viewH / 2)),
-  ];
+  return defaultSymmetryCenter(currentViewportBounds(), state.selection);
 }
 
 function centerSymmetryAxis(): void {
-  const viewMaxX = state.camX + BigInt(state.viewW - 1);
-  const viewMaxY = state.camY + BigInt(state.viewH - 1);
-  const ownedVisible =
-    ownedClaim !== null &&
-    ownedClaim.maxX >= state.camX &&
-    ownedClaim.minX <= viewMaxX &&
-    ownedClaim.maxY >= state.camY &&
-    ownedClaim.minY <= viewMaxY;
-  if (ownedClaim && ownedVisible) {
-    const [cx, cy] = claimCenter(ownedClaim);
-    state.symmetryAxisX = cx;
-    state.symmetryAxisY = cy;
-    showToast(`Symmetry axis centered on ${ownedClaim.owner}'s claim (${cx}, ${cy})`);
-  } else {
-    state.symmetryAxisX = state.camX + BigInt(Math.floor(state.viewW / 2));
-    state.symmetryAxisY = state.camY + BigInt(Math.floor(state.viewH / 2));
-    showToast(`Symmetry axis centered at (${state.symmetryAxisX}, ${state.symmetryAxisY})`);
-  }
+  const [cx, cy] = defaultSymmetryCenter(currentViewportBounds(), state.selection);
+  state.symmetryAxisX = cx;
+  state.symmetryAxisY = cy;
   state.symAxisPlaced = true;
+  showToast(`Symmetry axis centered at (${cx}, ${cy})`);
   scheduleRender();
 }
 
@@ -1771,7 +1790,7 @@ function renderOverlay(): void {
           } else {
             const col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
             if (!col) continue;
-            overlayCtx.fillStyle = `rgba(${col.r}, ${col.g}, ${col.b}, 0.78)`;
+            overlayCtx.fillStyle = `rgba(${col.r}, ${col.g}, ${col.b}, ${Math.max(0.15, Math.min(0.9, 0.78 * state.brushOpacity)).toFixed(2)})`;
             overlayCtx.fillRect(sx, sy, z, z);
           }
         }
@@ -2527,6 +2546,7 @@ function shouldUseCustomStrokePath(): boolean {
     state.ditherMode !== 'solid' ||
     state.symmetryMode !== 'off' ||
     state.selection !== null ||
+    (state.brushOpacity < 1 && state.tool !== 'eraser') ||
     (state.pixelPerfect && state.brushSize === 1 && state.tool === 'pencil')
   );
 }
@@ -2560,10 +2580,18 @@ function applyBrushPointCustom(
     for (const [px, py] of targets) {
       const k = `${px},${py}`;
       if (!strokeOriginalPixels.has(k)) {
-        strokeOriginalPixels.set(k, getLayerPixel(layer, px, py));
+        const orig = getLayerPixel(layer, px, py);
+        strokeOriginalPixels.set(k, orig);
+        if (!isEraser && state.brushOpacity < 1) {
+          strokeBlendBasePixels.set(k, orig ?? readCompositeRGB(px, py));
+        }
       }
-      const next = colorForToolAt(px, py, isEraser);
+      let next = colorForToolAt(px, py, isEraser);
       if (!isEraser && next === null) continue;
+      if (!isEraser && next !== null && state.brushOpacity < 1) {
+        const base = strokeBlendBasePixels.get(k) ?? readCompositeRGB(px, py);
+        next = blendRGB(base, next, state.brushOpacity);
+      }
       const before = getLayerPixel(layer, px, py);
       setLayerPixel(layer, px, py, next);
       markLayerChunkDirty(layer.id, chunkOf(px), chunkOf(py));
@@ -2578,8 +2606,12 @@ function applyBrushPointCustom(
     if (!strokeOriginalPixels.has(k)) {
       strokeOriginalPixels.set(k, readPixelFromChunk(px, py));
     }
-    const next = colorForToolAt(px, py, isEraser);
+    let next = colorForToolAt(px, py, isEraser);
     if (next === null) continue;
+    if (!isEraser && state.brushOpacity < 1) {
+      const base = strokeOriginalPixels.get(k) ?? readPixelFromChunk(px, py);
+      next = blendRGB(base, next, state.brushOpacity);
+    }
     const before = readPixelFromChunk(px, py);
     setPixelInChunk(px, py, next.r, next.g, next.b);
     editHistory.record(px, py, before, next);
@@ -2625,6 +2657,7 @@ function beginBrushStroke(wx: bigint, wy: bigint, color: RGB): void {
   flushPendingStroke(false);
   flushCustomBatch();
   strokeOriginalPixels.clear();
+  strokeBlendBasePixels.clear();
   activePixelPerfectTrail = [];
 
   const layer = getActiveDraftLayer();
@@ -2852,8 +2885,12 @@ function performBucketFill(wx: bigint, wy: bigint): void {
 
   const ops: WorldPixel[] = [];
   for (const [px, py] of allPoints) {
-    const col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
+    let col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
     if (!col) continue;
+    if (state.brushOpacity < 1) {
+      const base = layer ? (getLayerPixel(layer, px, py) ?? readCompositeRGB(px, py)) : readPixelFromChunk(px, py);
+      col = blendRGB(base, col, state.brushOpacity);
+    }
     ops.push({ x: px, y: py, r: col.r, g: col.g, b: col.b });
   }
   if (ops.length === 0) return;
@@ -3043,6 +3080,11 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
 
   const symHit = hitTestSymmetryAxis(e.clientX, e.clientY, e.pointerType === 'touch');
   if (symHit) {
+    if (!state.symAxisPlaced) {
+      const [ax, ay] = effectiveSymAxis();
+      state.symmetryAxisX = ax;
+      state.symmetryAxisY = ay;
+    }
     state.activePointerId = e.pointerId;
     captureCanvasPointer(e.pointerId);
     state.dragging = true;
@@ -3366,7 +3408,8 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
           layer !== null ||
           state.ditherMode !== 'solid' ||
           state.symmetryMode !== 'off' ||
-          state.selection !== null;
+          state.selection !== null ||
+          state.brushOpacity < 1;
 
         if (!useCustom) {
           if (!canEditLivePoints(basePts)) {
@@ -3397,8 +3440,12 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
               const k = `${px},${py}`;
               if (seen.has(k)) continue;
               seen.add(k);
-              const col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
+              let col = ditherColorAt(px, py, state.ditherMode, state.rgb, state.secondaryRgb);
               if (!col) continue;
+              if (state.brushOpacity < 1) {
+                const base = layer ? (getLayerPixel(layer, px, py) ?? readCompositeRGB(px, py)) : readPixelFromChunk(px, py);
+                col = blendRGB(base, col, state.brushOpacity);
+              }
               ops.push({ x: px, y: py, r: col.r, g: col.g, b: col.b });
               if (!layer) liveCheck.push([px, py]);
             }
@@ -4124,6 +4171,11 @@ colorHex.addEventListener('change', () => {
     colorHex.value = rgbToHex(active.r, active.g, active.b);
   }
 });
+brushOpacityInput.addEventListener('input', () => {
+  const pct = Math.max(5, Math.min(100, Number.parseInt(brushOpacityInput.value, 10) || 100));
+  state.brushOpacity = pct / 100;
+  syncColorControlsUI();
+});
 
 btnSlotPrimary.addEventListener('click', () => setActiveColorSlot('primary'));
 btnSlotSecondary.addEventListener('click', () => setActiveColorSlot('secondary'));
@@ -4177,11 +4229,16 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-sym]')) {
   btn.addEventListener('click', () => {
     const sym = btn.dataset.sym as SymmetryMode | undefined;
     if (!sym) return;
-    if (state.symmetryMode === 'off' && sym !== 'off' && !state.symAxisPlaced) {
-      const [cx, cy] = effectiveSymAxis();
-      state.symmetryAxisX = cx;
-      state.symmetryAxisY = cy;
-      state.symAxisPlaced = true;
+    if (sym !== 'off') {
+      const next = ensureSymmetryAxisInView(
+        { axisX: state.symmetryAxisX, axisY: state.symmetryAxisY, placed: state.symAxisPlaced },
+        sym,
+        currentViewportBounds(),
+        state.selection
+      );
+      state.symmetryAxisX = next.axisX;
+      state.symmetryAxisY = next.axisY;
+      state.symAxisPlaced = next.placed;
     }
     state.symmetryMode = sym;
     for (const b of document.querySelectorAll<HTMLButtonElement>('[data-sym]')) {
@@ -4189,7 +4246,9 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-sym]')) {
       b.classList.toggle('is-active', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
-    showToast(sym === 'off' ? 'Symmetry: Off' : `Symmetry: ${btn.textContent?.trim()}`);
+    showToast(
+      sym === 'off' ? 'Symmetry: Off' : `Symmetry: ${btn.textContent?.trim()} (drag pink line to move)`
+    );
     scheduleRender();
   });
 }

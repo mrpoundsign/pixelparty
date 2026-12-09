@@ -8,16 +8,18 @@ import (
 	"math"
 	"time"
 
+	"github.com/mrpoundsign/pixelparty/internal/coord"
 	_ "modernc.org/sqlite"
 )
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS chunks (
-	cx         INTEGER NOT NULL,
-	cy         INTEGER NOT NULL,
-	version    INTEGER NOT NULL DEFAULT 1,
-	updated_at INTEGER NOT NULL,
-	png        BLOB NOT NULL,
+	cx           INTEGER NOT NULL,
+	cy           INTEGER NOT NULL,
+	version      INTEGER NOT NULL DEFAULT 1,
+	updated_at   INTEGER NOT NULL,
+	last_visited INTEGER NOT NULL DEFAULT 0,
+	png          BLOB NOT NULL,
 	PRIMARY KEY (cx, cy)
 ) WITHOUT ROWID;
 
@@ -125,11 +127,18 @@ type ClaimMemberRecord struct {
 }
 
 type ChunkRecord struct {
-	CX        int64
-	CY        int64
-	Version   uint64
-	UpdatedAt int64
-	PNG       []byte
+	CX          int64
+	CY          int64
+	Version     uint64
+	UpdatedAt   int64
+	LastVisited int64
+	PNG         []byte
+}
+
+type StaleChunk struct {
+	CX      int64
+	CY      int64
+	Version uint64
 }
 
 type ChunkDelete struct {
@@ -210,18 +219,21 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate claims schema: %w", err)
 	}
+	if err := ensureChunksLastVisitedColumn(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate chunks schema: %w", err)
+	}
 
 	return &Store{db: db}, nil
 }
 
-func ensureClaimsPublicEditColumn(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(claims);`)
+func tableHasColumn(ctx context.Context, db *sql.DB, tableName, columnName string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+tableName+`);`)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	hasCol := false
 	for rows.Next() {
 		var (
 			cid        int
@@ -232,20 +244,39 @@ func ensureClaimsPublicEditColumn(ctx context.Context, db *sql.DB) error {
 			pk         int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
-			return err
+			return false, err
 		}
-		if name == "public_edit" {
-			hasCol = true
-			break
+		if name == columnName {
+			return true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
+	return false, rows.Err()
+}
+
+func ensureClaimsPublicEditColumn(ctx context.Context, db *sql.DB) error {
+	hasCol, err := tableHasColumn(ctx, db, "claims", "public_edit")
+	if err != nil || hasCol {
 		return err
 	}
-	if hasCol {
-		return nil
-	}
 	_, err = db.ExecContext(ctx, `ALTER TABLE claims ADD COLUMN public_edit INTEGER NOT NULL DEFAULT 0;`)
+	return err
+}
+
+func ensureChunksLastVisitedColumn(ctx context.Context, db *sql.DB) error {
+	hasCol, err := tableHasColumn(ctx, db, "chunks", "last_visited")
+	if err != nil {
+		return err
+	}
+	if !hasCol {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE chunks ADD COLUMN last_visited INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return err
+		}
+		// Give pre-existing chunks a full expiration window starting from upgrade time.
+		if _, err := db.ExecContext(ctx, `UPDATE chunks SET last_visited = ? WHERE last_visited = 0;`, time.Now().Unix()); err != nil {
+			return err
+		}
+	}
+	_, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_chunks_last_visited ON chunks (last_visited);`)
 	return err
 }
 
@@ -269,9 +300,9 @@ func (s *Store) GetChunk(ctx context.Context, cx, cy int64) (ChunkRecord, bool, 
 	var ver int64
 	err := s.db.QueryRowContext(
 		ctx,
-		"SELECT cx, cy, version, updated_at, png FROM chunks WHERE cx = ? AND cy = ?",
+		"SELECT cx, cy, version, updated_at, last_visited, png FROM chunks WHERE cx = ? AND cy = ?",
 		cx, cy,
-	).Scan(&rec.CX, &rec.CY, &ver, &rec.UpdatedAt, &rec.PNG)
+	).Scan(&rec.CX, &rec.CY, &ver, &rec.UpdatedAt, &rec.LastVisited, &rec.PNG)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ChunkRecord{}, false, nil
 	}
@@ -288,7 +319,7 @@ func (s *Store) GetChunksInRange(ctx context.Context, minCX, minCY, maxCX, maxCY
 	}
 	rows, err := s.db.QueryContext(
 		ctx,
-		"SELECT cx, cy, version, updated_at, png FROM chunks WHERE cx BETWEEN ? AND ? AND cy BETWEEN ? AND ?",
+		"SELECT cx, cy, version, updated_at, last_visited, png FROM chunks WHERE cx BETWEEN ? AND ? AND cy BETWEEN ? AND ?",
 		minCX, maxCX, minCY, maxCY,
 	)
 	if err != nil {
@@ -300,7 +331,7 @@ func (s *Store) GetChunksInRange(ctx context.Context, minCX, minCY, maxCX, maxCY
 	for rows.Next() {
 		var rec ChunkRecord
 		var ver int64
-		if err := rows.Scan(&rec.CX, &rec.CY, &ver, &rec.UpdatedAt, &rec.PNG); err != nil {
+		if err := rows.Scan(&rec.CX, &rec.CY, &ver, &rec.UpdatedAt, &rec.LastVisited, &rec.PNG); err != nil {
 			return nil, err
 		}
 		rec.Version = uint64(ver)
@@ -326,12 +357,13 @@ func (s *Store) CommitChunks(ctx context.Context, upserts []ChunkRecord, deletes
 
 	if len(upserts) > 0 {
 		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO chunks (cx, cy, version, updated_at, png)
-			VALUES (?, ?, ?, ?, ?)
+			INSERT INTO chunks (cx, cy, version, updated_at, last_visited, png)
+			VALUES (?, ?, ?, ?, ?, ?)
 			ON CONFLICT(cx, cy) DO UPDATE SET
-				version    = excluded.version,
-				updated_at = excluded.updated_at,
-				png        = excluded.png
+				version      = excluded.version,
+				updated_at   = excluded.updated_at,
+				last_visited = MAX(chunks.last_visited, excluded.last_visited),
+				png          = excluded.png
 			WHERE excluded.version >= chunks.version
 		`)
 		if err != nil {
@@ -343,7 +375,11 @@ func (s *Store) CommitChunks(ctx context.Context, upserts []ChunkRecord, deletes
 			if updatedAt == 0 {
 				updatedAt = now
 			}
-			if _, err := stmt.ExecContext(ctx, r.CX, r.CY, int64(r.Version), updatedAt, r.PNG); err != nil {
+			lastVisited := r.LastVisited
+			if lastVisited == 0 {
+				lastVisited = updatedAt
+			}
+			if _, err := stmt.ExecContext(ctx, r.CX, r.CY, int64(r.Version), updatedAt, lastVisited, r.PNG); err != nil {
 				_ = stmt.Close()
 				return err
 			}
@@ -386,6 +422,61 @@ func (s *Store) CommitChunks(ctx context.Context, upserts []ChunkRecord, deletes
 	}
 
 	return tx.Commit()
+}
+
+// TouchChunksVisited monotonically advances last_visited for existing chunk rows.
+func (s *Store) TouchChunksVisited(ctx context.Context, visits map[coord.ChunkKey]int64) error {
+	if len(visits) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `UPDATE chunks SET last_visited = MAX(last_visited, ?) WHERE cx = ? AND cy = ?`)
+	if err != nil {
+		return err
+	}
+	for k, ts := range visits {
+		if _, err := stmt.ExecContext(ctx, ts, k.CX, k.CY); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListStaleChunks returns stored chunks whose last_visited and updated_at are older than cutoffUnix.
+func (s *Store) ListStaleChunks(ctx context.Context, cutoffUnix int64, limit int) ([]StaleChunk, error) {
+	if limit <= 0 {
+		limit = 256
+	}
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT cx, cy, version FROM chunks WHERE last_visited < ? AND updated_at < ? ORDER BY last_visited ASC, cx ASC, cy ASC LIMIT ?`,
+		cutoffUnix, cutoffUnix, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []StaleChunk
+	for rows.Next() {
+		var sc StaleChunk
+		var ver int64
+		if err := rows.Scan(&sc.CX, &sc.CY, &ver); err != nil {
+			return nil, err
+		}
+		sc.Version = uint64(ver)
+		out = append(out, sc)
+	}
+	return out, rows.Err()
 }
 
 // Checkpoint flushes WAL pages back into the main SQLite database file.

@@ -5,8 +5,11 @@ import {
   ditherColorAt,
   filterPixelPerfect,
   expandSymmetryPoints,
+  defaultSymmetryCenter,
+  ensureSymmetryAxisInView,
   shadeColor,
   rgbToHsl,
+  blendRGB,
   floodFillBounded,
   colorsEqual,
   computeOutlinePoints,
@@ -87,6 +90,34 @@ test('expandSymmetryPoints mirrors across h, v, and quad axes and deduplicates o
   assert.deepEqual(expandSymmetryPoints(10n, 20n, 'quad', 10n, 20n), [[10n, 20n]]);
 });
 
+test('defaultSymmetryCenter and ensureSymmetryAxisInView keep mirror axes visible', () => {
+  const view = { minX: 100n, maxX: 199n, minY: 200n, maxY: 299n };
+  assert.deepEqual(defaultSymmetryCenter(view, null), [149n, 249n]);
+
+  // In-view selection wins; off-screen selection falls back to viewport center
+  assert.deepEqual(defaultSymmetryCenter(view, { x: 110n, y: 210n, w: 20, h: 10 }), [120n, 215n]);
+  assert.deepEqual(defaultSymmetryCenter(view, { x: 0n, y: 0n, w: 20, h: 20 }), [149n, 249n]);
+
+  // First placement centers in view instead of 0n or a distant claim
+  assert.deepEqual(ensureSymmetryAxisInView({ axisX: 0n, axisY: 0n, placed: false }, 'h', view, null), {
+    axisX: 149n,
+    axisY: 249n,
+    placed: true,
+  });
+
+  // Stale placed axis far away (e.g. after panning/bookmarking) re-centers into the current viewport
+  assert.deepEqual(
+    ensureSymmetryAxisInView({ axisX: 2886038437958220213n, axisY: -3683138212370973039n, placed: true }, 'quad', view, null),
+    { axisX: 149n, axisY: 249n, placed: true }
+  );
+
+  // User-dragged visible X axis stays put while off-screen Y axis snaps into view when switching to quad
+  assert.deepEqual(
+    ensureSymmetryAxisInView({ axisX: 130n, axisY: 10n, placed: true }, 'quad', view, null),
+    { axisX: 130n, axisY: 249n, placed: true }
+  );
+});
+
 test('shadeColor lightens/darkens and hue-shifts highlights warmer and shadows cooler', () => {
   const base: RGB = { r: 200, g: 80, b: 80 }; // hue ~0°
   const lighter = shadeColor(base, 'lighten', true, 0.12);
@@ -96,6 +127,29 @@ test('shadeColor lightens/darkens and hue-shifts highlights warmer and shadows c
   // Warm highlight should shift hue toward yellow (>0°), cool shadow toward blue/indigo (>200° wrapping below 360°)
   assert.ok(rgbToHsl(lighter).h > 0 && rgbToHsl(lighter).h < 60);
   assert.ok(rgbToHsl(darker).h > 300 && rgbToHsl(darker).h < 360);
+
+  // Near-white (255, 254, 254) and pure white must darken into neutral gray without pink saturation spike.
+  const whiteDark = shadeColor({ r: 255, g: 255, b: 255 }, 'darken', true, 0.12);
+  assert.equal(whiteDark.r, whiteDark.g);
+  assert.equal(whiteDark.g, whiteDark.b);
+  assert.ok(whiteDark.r < 255);
+
+  const nearWhiteDark = shadeColor({ r: 255, g: 254, b: 254 }, 'darken', true, 0.12);
+  assert.equal(nearWhiteDark.r, nearWhiteDark.g);
+  assert.equal(nearWhiteDark.g, nearWhiteDark.b);
+
+  // Near-black (1, 0, 0) must lighten into neutral dark gray without red spike.
+  const nearBlackLight = shadeColor({ r: 1, g: 0, b: 0 }, 'lighten', true, 0.12);
+  assert.equal(nearBlackLight.r, nearBlackLight.g);
+  assert.equal(nearBlackLight.g, nearBlackLight.b);
+  assert.ok(nearBlackLight.r > 0);
+
+  // Pastel colors must never increase RGB chroma when darkened.
+  const pastel: RGB = { r: 255, g: 200, b: 200 };
+  const pastelDark = shadeColor(pastel, 'darken', true, 0.12);
+  const origSpread = Math.max(pastel.r, pastel.g, pastel.b) - Math.min(pastel.r, pastel.g, pastel.b);
+  const darkSpread = Math.max(pastelDark.r, pastelDark.g, pastelDark.b) - Math.min(pastelDark.r, pastelDark.g, pastelDark.b);
+  assert.ok(darkSpread <= origSpread + 1);
 });
 
 test('floodFillBounded detects bounds contact, closed interiors, and pixel limit overrun', () => {
@@ -180,4 +234,20 @@ test('parsePaletteText handles Lospec hex lists and GIMP .gpl palettes', () => {
 
   const gpl = parsePaletteText('GIMP Palette\nName: Test\n# comment\n255   0 128 Rose\n 16 32 48 Slate');
   assert.deepEqual(gpl, ['#ff0080', '#102030']);
+});
+
+test('blendRGB alpha-blends foreground over background and clamps out-of-range alpha', () => {
+  const WHITE: RGB = { r: 255, g: 255, b: 255 };
+  const BLACK: RGB = { r: 0, g: 0, b: 0 };
+
+  assert.deepEqual(blendRGB(WHITE, BLACK, 0), WHITE);
+  assert.deepEqual(blendRGB(WHITE, BLACK, -0.5), WHITE);
+  assert.deepEqual(blendRGB(WHITE, BLACK, 1), BLACK);
+  assert.deepEqual(blendRGB(WHITE, BLACK, 1.5), BLACK);
+  assert.deepEqual(blendRGB(WHITE, BLACK, 0.5), { r: 128, g: 128, b: 128 });
+  assert.deepEqual(blendRGB({ r: 200, g: 100, b: 50 }, { r: 0, g: 200, b: 250 }, 0.25), {
+    r: 150,
+    g: 125,
+    b: 100,
+  });
 });

@@ -356,6 +356,99 @@ func (h *Hub) StartStarterRefresher(ctx context.Context, idleTimeout, checkInter
 	})
 }
 
+// ExpireStaleChunksOnce deletes or trims up to maxChunks stored chunks whose last_visited and updated_at
+// timestamps are older than ttl, while protecting all active viewer chunks, active claims, and the starter area.
+func (h *Hub) ExpireStaleChunksOnce(ctx context.Context, ttl time.Duration, maxChunks int) (world.ExpireResult, error) {
+	if ttl <= 0 || h.world == nil {
+		return world.ExpireResult{}, nil
+	}
+	now := h.now()
+	cutoff := now.Add(-ttl)
+
+	h.mu.RLock()
+	activeKeys := make(map[coord.ChunkKey]struct{}, len(h.chunkSubs))
+	for ck := range h.chunkSubs {
+		activeKeys[ck] = struct{}{}
+	}
+	h.mu.RUnlock()
+
+	cm := h.claims.Load()
+	protectedFn := func(cb coord.Bounds) []coord.Bounds {
+		var protected []coord.Bounds
+		if h.hasStarterBounds && cb.Overlaps(h.starterBounds) {
+			protected = append(protected, h.starterBounds)
+		}
+		if cm != nil {
+			for _, cl := range cm.QueryRect(cb.MinX, cb.MinY, cb.MaxX, cb.MaxY) {
+				protected = append(protected, coord.Bounds{
+					MinX: cl.MinX,
+					MinY: cl.MinY,
+					MaxX: cl.MaxX,
+					MaxY: cl.MaxY,
+				})
+			}
+		}
+		return protected
+	}
+
+	res, err := h.world.ExpireStaleChunks(ctx, now, cutoff, activeKeys, protectedFn, maxChunks)
+	if err == nil && len(res.ChangedChunks) > 0 {
+		h.BroadcastChunks(ctx, res.ChangedChunks)
+	}
+	return res, err
+}
+
+// StartChunkExpiration runs an initial sweep and periodic background sweeps to clear unvisited,
+// unclaimed chunks older than ttl while preserving claims and the starter area.
+func (h *Hub) StartChunkExpiration(ctx context.Context, ttl, checkInterval time.Duration) {
+	if ttl <= 0 || h.world == nil {
+		return
+	}
+	if checkInterval <= 0 {
+		checkInterval = time.Hour
+	}
+
+	const batchSize = 256
+	const maxBatchesPerRun = 4
+	runSweep := func() {
+		totalDeleted := 0
+		totalTrimmed := 0
+		totalPixels := 0
+		for range maxBatchesPerRun {
+			res, err := h.ExpireStaleChunksOnce(ctx, ttl, batchSize)
+			if err != nil {
+				log.Printf("chunk expiration sweep error: %v", err)
+				break
+			}
+			totalDeleted += res.DeletedChunks
+			totalTrimmed += res.TrimmedChunks
+			totalPixels += res.ClearedPixels
+			if res.CheckedChunks < batchSize {
+				break
+			}
+		}
+		if totalDeleted > 0 || totalTrimmed > 0 {
+			log.Printf("Expired unvisited unclaimed canvas areas: deleted=%d trimmed=%d clearedPixels=%d (ttl=%s)", totalDeleted, totalTrimmed, totalPixels, ttl)
+		}
+	}
+
+	runSweep()
+	h.starterWG.Go(func() {
+		ticker := time.NewTicker(checkInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-h.starterStop:
+				return
+			case <-ticker.C:
+				runSweep()
+			}
+		}
+	})
+}
+
 func (h *Hub) BroadcastClaimsChanged() {
 	frame := protocol.EncodeClaimsChanged()
 	h.mu.RLock()
@@ -1103,6 +1196,13 @@ func (c *Client) handleViewport(ctx context.Context, data []byte) {
 	if err != nil {
 		c.sendError("failed to load viewport chunks")
 		return
+	}
+	if len(snapshots) > 0 {
+		visited := make([]coord.ChunkKey, len(snapshots))
+		for i, snap := range snapshots {
+			visited[i] = snap.Key
+		}
+		c.hub.world.MarkVisited(c.hub.now(), visited...)
 	}
 
 	if len(c.sentChunks) > maxSentChunkTracked {

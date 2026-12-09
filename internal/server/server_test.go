@@ -25,6 +25,7 @@ import (
 	"github.com/mrpoundsign/pixelparty/internal/ratelimit"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 	"github.com/mrpoundsign/pixelparty/internal/world"
+	"github.com/mrpoundsign/pixelparty/web"
 )
 
 func setupTestServerWithOpts(t *testing.T, opts ...Option) (http.Handler, *world.World) {
@@ -923,5 +924,38 @@ func TestExportByClaim(t *testing.T) {
 	authSrv.ServeHTTP(unauthRec, unauthReq)
 	if unauthRec.Code != http.StatusUnauthorized {
 		t.Fatalf("auth-enabled GET /api/export?claim=mine without session status = %d, want 401", unauthRec.Code)
+	}
+}
+
+func TestEmbeddedCursorFilesServedWithIconMime(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "srv_cur.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	cm, err := claims.New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := world.New(st, 64, time.Hour)
+	defer func() { _ = w.Close(t.Context()) }()
+	h := hub.New(w, st)
+	defer h.Shutdown()
+
+	srv := New(w, h, st, cm, web.StaticFS())
+	for _, name := range []string{"shade.cur", "line.cur", "rect.cur", "circle.cur", "select.cur", "paste.cur"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cursors/"+name+"?v=1", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /cursors/%s status = %d, want 200", name, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/x-icon") {
+			t.Fatalf("GET /cursors/%s Content-Type = %q, want image/x-icon", name, ct)
+		}
+		body := rec.Body.Bytes()
+		if len(body) < 6 || body[0] != 0 || body[1] != 0 || body[2] != 2 || body[3] != 0 {
+			t.Fatalf("GET /cursors/%s invalid CUR header", name)
+		}
 	}
 }

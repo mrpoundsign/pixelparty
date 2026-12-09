@@ -51,6 +51,11 @@ func (b Bounds) Contains(x, y int64) bool {
 	return x >= b.MinX && x <= b.MaxX && y >= b.MinY && y <= b.MaxY
 }
 
+// Overlaps reports whether b and other share at least one pixel.
+func (b Bounds) Overlaps(other Bounds) bool {
+	return b.MinX <= other.MaxX && b.MaxX >= other.MinX && b.MinY <= other.MaxY && b.MaxY >= other.MinY
+}
+
 // Width returns the horizontal pixel span of b.
 func (b Bounds) Width() int64 {
 	if b.MaxX < b.MinX {

@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Brush Opacity Slider**: Added a compact `5%–100%` Opacity slider inside the Color & Palette popover that alpha-blends strokes, shapes, and bucket fills against underlying pixels without compounding during a stroke.
+- **Unvisited Area Expiration (Except Claims)**: Tracks per-chunk visit timestamps (`last_visited`) and periodically clears unvisited, unclaimed chunks after 7 days (`-chunk-expire` / `PIXELPARTY_CHUNK_EXPIRE`, default `168h`), while preserving all land claims, active viewer areas, and the `#welcome` starter area.
+
 ### Changed
+- **Brand Tagline**: Updated the header subtitle and page title to `"Live Multiplayer Pixel Art"`.
 - **Selection Paint Masking & Shade Brush Precision**: Active marquee selections (`S`) now clip Pencil, Eraser, Shade, Shapes, and Bucket Fill strictly inside the selected rectangle; the Shade (`D`) cursor uses a centered crosshair with a smaller half-shaded badge, auto-activates when toggling `Shade: Darken`, and samples underlying composite artwork when shading on draft layers.
+
+### Fixed
+- **Near-White/Near-Black Shade Brush Saturation**: Clamped `shadeColor` saturation against source RGB chroma so darkening off-by-1 near-white pixels (or lightening near-black pixels) produces neutral grays instead of pastel pink or red spikes.
+- **Crosshair Cursor Hotspot Alignment**: Replaced SVG crosshair cursors (`Shade`, `Line`, `Square`, `Circle`, `Select`, `Paste`) with native multi-resolution `.cur` files (`32×32`, `48×48`, `64×64` + embedded centered hotspots and center dots, plus `25×25` SVG fallback) so click targets stay dead-center across Windows DPI scaling and browser zoom.
+- **Symmetry Axis Placement**: Enabling `Horiz` / `Vert` / `Quad` or clicking `Center Axis` now places the mirror axis on the active selection or current viewport center instead of jumping to an off-screen claim or stale off-screen coordinates, and teleporting re-centers it.
 
 ## v0.2.0 — 2026-12-08
 

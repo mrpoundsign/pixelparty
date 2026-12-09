@@ -185,6 +185,50 @@ export function expandSymmetryPoints(
   return out;
 }
 
+export interface SymmetryAxisState {
+  axisX: bigint;
+  axisY: bigint;
+  placed: boolean;
+}
+
+/** Return the center of selection when in view, otherwise the current viewport center. */
+export function defaultSymmetryCenter(
+  view: WorldBounds,
+  selection: { x: bigint; y: bigint; w: number; h: number } | null
+): readonly [bigint, bigint] {
+  if (selection && selection.w > 0 && selection.h > 0) {
+    const sx = selection.x + BigInt(Math.floor(selection.w / 2));
+    const sy = selection.y + BigInt(Math.floor(selection.h / 2));
+    if (sx >= view.minX && sx <= view.maxX && sy >= view.minY && sy <= view.maxY) {
+      return [sx, sy];
+    }
+  }
+  const vx = view.minX + (view.maxX - view.minX) / 2n;
+  const vy = view.minY + (view.maxY - view.minY) / 2n;
+  return [vx, vy];
+}
+
+/** Keep active symmetry axes inside the current viewport when enabling or switching modes. */
+export function ensureSymmetryAxisInView(
+  cur: SymmetryAxisState,
+  mode: SymmetryMode,
+  view: WorldBounds,
+  selection: { x: bigint; y: bigint; w: number; h: number } | null
+): SymmetryAxisState {
+  if (mode === 'off') return cur;
+  const [dx, dy] = defaultSymmetryCenter(view, selection);
+  if (!cur.placed) {
+    return { axisX: dx, axisY: dy, placed: true };
+  }
+  const visX = cur.axisX >= view.minX && cur.axisX <= view.maxX;
+  const visY = cur.axisY >= view.minY && cur.axisY <= view.maxY;
+  return {
+    axisX: visX ? cur.axisX : dx,
+    axisY: visY ? cur.axisY : dy,
+    placed: true,
+  };
+}
+
 export function colorsEqual(a: RGB | null, b: RGB | null): boolean {
   if (a === null || b === null) return a === b;
   return a.r === b.r && a.g === b.g && a.b === b.b;
@@ -192,6 +236,18 @@ export function colorsEqual(a: RGB | null, b: RGB | null): boolean {
 
 function clampByte(n: number): number {
   return Math.max(0, Math.min(255, Math.round(n)));
+}
+
+/** Alpha-blend an opaque foreground RGB color over an underlying opaque RGB color. */
+export function blendRGB(under: RGB, over: RGB, alpha: number): RGB {
+  const a = Math.max(0, Math.min(1, alpha));
+  if (a >= 1) return { r: over.r, g: over.g, b: over.b };
+  if (a <= 0) return { r: under.r, g: under.g, b: under.b };
+  return {
+    r: clampByte(under.r + (over.r - under.r) * a),
+    g: clampByte(under.g + (over.g - under.g) * a),
+    b: clampByte(under.b + (over.b - under.b) * a),
+  };
 }
 
 /** Convert RGB (0..255) to HSL (h in 0..360, s/l in 0..1). */
@@ -240,18 +296,26 @@ export function hslToRgb(h: number, s: number, l: number): RGB {
 /** Lighten or darken an RGB pixel with optional pixel-art hue shifting (highlights warmer, shadows cooler). */
 export function shadeColor(rgb: RGB, mode: ShadeMode, hueShift: boolean, step = 0.12): RGB {
   const hsl = rgbToHsl(rgb);
+  const origChroma =
+    (Math.max(rgb.r, rgb.g, rgb.b) - Math.min(rgb.r, rgb.g, rgb.b)) / 255;
   const nextL =
     mode === 'lighten'
       ? Math.min(1, hsl.l + step)
       : Math.max(0, hsl.l - step);
+  const maxChromaAtNextL = 1 - Math.abs(2 * nextL - 1);
+  // Clamp saturation by original chroma so 1-bit near-white/near-black jitter never explodes to neon/pink.
+  const nextS =
+    origChroma <= 0.015 || maxChromaAtNextL <= 0
+      ? 0
+      : Math.min(hsl.s, origChroma / maxChromaAtNextL);
   let nextH = hsl.h;
-  if (hueShift && hsl.s > 0.05) {
+  if (hueShift && origChroma > 0.05) {
     const targetHue = mode === 'lighten' ? 60 : 240;
-    let delta = ((targetHue - hsl.h + 540) % 360) - 180;
+    const delta = ((targetHue - hsl.h + 540) % 360) - 180;
     const nudge = Math.sign(delta) * Math.min(10, Math.abs(delta) * 0.25);
     nextH = (hsl.h + nudge + 360) % 360;
   }
-  return hslToRgb(nextH, hsl.s, nextL);
+  return hslToRgb(nextH, nextS, nextL);
 }
 
 export const MAX_FLOOD_FILL_PIXELS = 16_384;

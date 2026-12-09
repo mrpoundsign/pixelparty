@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>PixelParty — Infinite 64-bit Shared Canvas</title>
+  <title>PixelParty — Live Multiplayer Pixel Art</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="stylesheet" href="/styles.css">
@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"></span>
       <span class="brand-title">PixelParty</span>
-      <span class="brand-sub">64-bit SQLite Canvas</span>
+      <span class="brand-sub">Live Multiplayer Pixel Art</span>
     </div>
 
     <div class="location-bar">
@@ -209,7 +209,7 @@
         <div class="popover-section">
           <div class="popover-subrow">
             <span class="popover-sublabel">Symmetry</span>
-            <button type="button" id="btn-sym-center" class="ghost-btn mini-btn" title="Place symmetry axis at owned claim or viewport center">Center Axis</button>
+            <button type="button" id="btn-sym-center" class="ghost-btn mini-btn" title="Place symmetry axis at selection or viewport center">Center Axis</button>
           </div>
           <div class="seg-row" role="group" aria-label="Symmetry mirror axes">
             <button type="button" class="seg-btn is-active" data-sym="off" aria-pressed="true">Off</button>
@@ -259,6 +259,11 @@
         <div class="color-controls">
           <input type="color" id="color-picker" value="#1e293b" aria-label="Choose custom color">
           <input type="text" id="color-hex" value="#1e293b" maxlength="7" aria-label="Hex color code" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <div class="slider-row">
+          <label for="brush-opacity" class="popover-sublabel">Opacity</label>
+          <input type="range" id="brush-opacity" class="studio-slider" min="5" max="100" step="5" value="100">
+          <span id="brush-opacity-val" class="mono-readout hint">100%</span>
         </div>
         <div id="recent-colors-wrap" class="recent-colors-wrap" hidden>
           <span class="popover-sublabel">Recent</span>

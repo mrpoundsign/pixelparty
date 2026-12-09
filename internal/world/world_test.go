@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/pixelparty/internal/coord"
+	"github.com/mrpoundsign/pixelparty/internal/protocol"
 	"github.com/mrpoundsign/pixelparty/internal/store"
 )
 
@@ -348,4 +349,119 @@ func TestResetRegionAndRegionStats(t *testing.T) {
 	checkPx(260, 260, color.RGBA{255, 255, 255, 255}, "cleared inside 2")
 	checkPx(254, 254, color.RGBA{25, 150, 220, 255}, "banner 1")
 	checkPx(258, 258, color.RGBA{230, 60, 90, 255}, "banner 2")
+}
+
+func TestExpireStaleChunksProtectsClaimsActiveAndVisited(t *testing.T) {
+	ctx := t.Context()
+	w, st := openTestWorld(t, 64)
+
+	now := time.Unix(2_000_000, 0)
+	oldTs := now.Add(-10 * 24 * time.Hour).Unix()
+	recentTs := now.Add(-2 * time.Hour)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+
+	blob := func(pts ...protocol.SparsePixel) []byte {
+		return encodeSparseBlob(pts)
+	}
+
+	// Seed 6 chunks all edited oldTs ago:
+	// (0,0): partial claim covering [0..99]x[0..99]; pixel (10,10) inside, (150,150) outside
+	// (1,0): unclaimed, unvisited -> should be deleted completely
+	// (2,0): unclaimed, but visited recently -> preserved
+	// (3,0): unclaimed, unvisited, but actively viewed -> preserved & touched
+	// (4,0): full chunk claim covering chunk -> preserved & touched
+	// (5,0): partial claim covering [0..49]x[0..49], pixel only at (100,100) outside claim -> trimmed to white & deleted
+	recs := []store.ChunkRecord{
+		{CX: 0, CY: 0, Version: 1, UpdatedAt: oldTs, LastVisited: oldTs, PNG: blob(
+			protocol.SparsePixel{LX: 10, LY: 10, R: 20, G: 30, B: 40},
+			protocol.SparsePixel{LX: 150, LY: 150, R: 200, G: 10, B: 10},
+		)},
+		{CX: 1, CY: 0, Version: 1, UpdatedAt: oldTs, LastVisited: oldTs, PNG: blob(
+			protocol.SparsePixel{LX: 5, LY: 5, R: 9, G: 8, B: 7},
+		)},
+		{CX: 2, CY: 0, Version: 1, UpdatedAt: oldTs, LastVisited: oldTs, PNG: blob(
+			protocol.SparsePixel{LX: 5, LY: 5, R: 11, G: 22, B: 33},
+		)},
+		{CX: 3, CY: 0, Version: 1, UpdatedAt: oldTs, LastVisited: oldTs, PNG: blob(
+			protocol.SparsePixel{LX: 5, LY: 5, R: 44, G: 55, B: 66},
+		)},
+		{CX: 4, CY: 0, Version: 1, UpdatedAt: oldTs, LastVisited: oldTs, PNG: blob(
+			protocol.SparsePixel{LX: 5, LY: 5, R: 77, G: 88, B: 99},
+		)},
+		{CX: 5, CY: 0, Version: 1, UpdatedAt: oldTs, LastVisited: oldTs, PNG: blob(
+			protocol.SparsePixel{LX: 100, LY: 100, R: 120, G: 130, B: 140},
+		)},
+	}
+	if err := st.CommitChunks(ctx, recs, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	w.MarkVisited(recentTs, coord.ChunkKey{CX: 2, CY: 0})
+	active := map[coord.ChunkKey]struct{}{
+		{CX: 3, CY: 0}: {},
+	}
+	partialClaim0 := coord.Bounds{MinX: 0, MinY: 0, MaxX: 99, MaxY: 99}
+	fullClaim4 := coord.Bounds{
+		MinX: coord.ChunkOrigin(4),
+		MinY: 0,
+		MaxX: coord.ChunkOrigin(4) + coord.ChunkMask,
+		MaxY: coord.ChunkMask,
+	}
+	partialClaim5 := coord.Bounds{
+		MinX: coord.ChunkOrigin(5),
+		MinY: 0,
+		MaxX: coord.ChunkOrigin(5) + 49,
+		MaxY: 49,
+	}
+	protectedFn := func(cb coord.Bounds) []coord.Bounds {
+		var out []coord.Bounds
+		for _, pb := range []coord.Bounds{partialClaim0, fullClaim4, partialClaim5} {
+			if cb.Overlaps(pb) {
+				out = append(out, pb)
+			}
+		}
+		return out
+	}
+
+	res, err := w.ExpireStaleChunks(ctx, now, cutoff, active, protectedFn, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DeletedChunks != 2 || res.TrimmedChunks != 1 || res.ProtectedChunks != 2 {
+		t.Fatalf("unexpected expire summary: %+v", res)
+	}
+
+	// (1,0) and (5,0) should be completely absent from SQLite.
+	for _, cx := range []int64{1, 5} {
+		if _, ok, err := st.GetChunk(ctx, cx, 0); err != nil || ok {
+			t.Fatalf("expected chunk (%d,0) deleted, got ok=%v err=%v", cx, ok, err)
+		}
+	}
+
+	// (2,0), (3,0), (4,0) should remain untouched in SQLite; (3,0) and (4,0) touched to now.
+	for _, cx := range []int64{2, 3, 4} {
+		rec, ok, err := st.GetChunk(ctx, cx, 0)
+		if err != nil || !ok {
+			t.Fatalf("expected chunk (%d,0) preserved, got ok=%v err=%v", cx, ok, err)
+		}
+		if (cx == 3 || cx == 4) && rec.LastVisited != now.Unix() {
+			t.Fatalf("expected chunk (%d,0) touched to %d, got %d", cx, now.Unix(), rec.LastVisited)
+		}
+	}
+
+	// (0,0) must keep claimed pixel (10,10) and clear unclaimed pixel (150,150) to white.
+	exp0, err := w.ExportPNG(ctx, 0, 0, 160, 160)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img0, err := png.Decode(bytes.NewReader(exp0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := color.RGBAModel.Convert(img0.At(10, 10)).(color.RGBA); got != (color.RGBA{20, 30, 40, 255}) {
+		t.Fatalf("claimed pixel (10,10) = %+v, want (20,30,40)", got)
+	}
+	if got := color.RGBAModel.Convert(img0.At(150, 150)).(color.RGBA); got != (color.RGBA{255, 255, 255, 255}) {
+		t.Fatalf("unclaimed pixel (150,150) not cleared: %+v", got)
+	}
 }

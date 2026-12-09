@@ -94,6 +94,7 @@ func main() {
 	starterTag := flag.String("starter-tag", envOrDefault("PIXELPARTY_STARTER_TAG", "welcome"), "Hashtag bookmark to center the starter area on (empty = origin 0,0)")
 	allowGuestDraw := flag.Bool("allow-guest-draw", envBoolOrDefault("PIXELPARTY_ALLOW_GUEST_DRAW", true), "Allow unauthenticated guests to draw and chat inside the starter area when Twitch auth is active")
 	starterRefreshIdle := flag.Duration("starter-refresh-idle", envDurationOrDefault("PIXELPARTY_STARTER_REFRESH_IDLE", 30*time.Minute), "Reset starter area to welcome banner after this idle duration with no edits (0 = disabled)")
+	chunkExpire := flag.Duration("chunk-expire", envDurationOrDefault("PIXELPARTY_CHUNK_EXPIRE", 7*24*time.Hour), "Clear unvisited, unclaimed canvas chunks older than this duration (0 = disabled)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -159,6 +160,9 @@ func main() {
 		bannerOps := welcome.BuildBanner(starterCX, starterCY)
 		h.StartStarterRefresher(ctx, *starterRefreshIdle, 30*time.Second, bannerOps)
 	}
+	if *chunkExpire > 0 {
+		h.StartChunkExpiration(ctx, *chunkExpire, time.Hour)
+	}
 
 	staticFS := web.StaticFS()
 	if *webDir != "" {
@@ -176,7 +180,7 @@ func main() {
 		log.Fatalf("listen %q: %v", *addr, err)
 	}
 
-	printBanner(ln.Addr().String(), *dbPath, authMgr, starterBounds, starterNormTag, hasStarter, *allowGuestDraw, *starterRefreshIdle)
+	printBanner(ln.Addr().String(), *dbPath, authMgr, starterBounds, starterNormTag, hasStarter, *allowGuestDraw, *starterRefreshIdle, *chunkExpire)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -207,7 +211,7 @@ func main() {
 	}
 }
 
-func printBanner(listenAddr, dbPath string, authMgr *auth.Manager, sb coord.Bounds, starterTag string, hasStarter, allowGuestDraw bool, refreshIdle time.Duration) {
+func printBanner(listenAddr, dbPath string, authMgr *auth.Manager, sb coord.Bounds, starterTag string, hasStarter, allowGuestDraw bool, refreshIdle, chunkExpire time.Duration) {
 	display := listenAddr
 	if after, ok := strings.CutPrefix(display, "[::]:"); ok {
 		display = "localhost:" + after
@@ -216,7 +220,11 @@ func printBanner(listenAddr, dbPath string, authMgr *auth.Manager, sb coord.Boun
 	} else if after, ok := strings.CutPrefix(display, "127.0.0.1:"); ok {
 		display = "localhost:" + after
 	}
-	fmt.Printf("PixelParty listening on http://%s (db: %s)\n", display, dbPath)
+	expireDesc := "disabled"
+	if chunkExpire > 0 {
+		expireDesc = chunkExpire.String()
+	}
+	fmt.Printf("PixelParty listening on http://%s (db: %s, chunk-expire: %s)\n", display, dbPath, expireDesc)
 	if authMgr != nil && authMgr.Enabled() {
 		starterDesc := "disabled"
 		if hasStarter {

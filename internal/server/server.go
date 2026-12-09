@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mrpoundsign/pixelparty/internal/auth"
 	"github.com/mrpoundsign/pixelparty/internal/claims"
@@ -22,6 +24,10 @@ import (
 
 // Option configures Server behavior.
 type Option func(*Server)
+
+func init() {
+	_ = mime.AddExtensionType(".cur", "image/x-icon")
+}
 
 // WithRateLimits overrides the default HTTP rate limiting configuration.
 func WithRateLimits(cfg ratelimit.Config) Option {
@@ -343,7 +349,8 @@ func (s *Server) handleChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, ok, err := s.world.GetChunkPNG(r.Context(), coord.ChunkKey{CX: cx, CY: cy})
+	ck := coord.ChunkKey{CX: cx, CY: cy}
+	snap, ok, err := s.world.GetChunkPNG(r.Context(), ck)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to load chunk")
 		return
@@ -356,6 +363,7 @@ func (s *Server) handleChunk(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(s.world.GetBlankChunkPNG())
 		return
 	}
+	s.world.MarkVisited(time.Now(), ck)
 	w.Header().Set("X-Chunk-Version", strconv.FormatUint(snap.Version, 10))
 	_, _ = w.Write(snap.PNG)
 }

@@ -27,9 +27,10 @@ const (
 	denseRGBBytes       = coord.ChunkSize * coord.ChunkSize * 3
 	defaultMaxCached    = 2048
 	defaultMaxMissing   = 8192
-	defaultTickInterval = 1 * time.Second
-	defaultMaxDirtyAge  = 15 * time.Second
-	checkpointInterval  = 60 * time.Second
+	defaultTickInterval  = 1 * time.Second
+	defaultMaxDirtyAge   = 15 * time.Second
+	checkpointInterval   = 60 * time.Second
+	visitedFlushInterval = 30 * time.Second
 )
 
 var (
@@ -140,12 +141,13 @@ type World struct {
 	encoder        png.Encoder
 	blankPNG       []byte
 
-	mu         sync.Mutex
-	cache      map[coord.ChunkKey]*chunkEntry
-	lru        *list.List
-	missing    map[coord.ChunkKey]*list.Element
-	missingLRU *list.List
-	flushing   map[coord.ChunkKey]*chunkPixelCopy
+	mu             sync.Mutex
+	cache          map[coord.ChunkKey]*chunkEntry
+	lru            *list.List
+	missing        map[coord.ChunkKey]*list.Element
+	missingLRU     *list.List
+	flushing       map[coord.ChunkKey]*chunkPixelCopy
+	pendingVisited map[coord.ChunkKey]int64
 
 	persistMu sync.Mutex
 	stopCh    chan struct{}
@@ -188,6 +190,7 @@ func New(st *store.Store, maxCached int, flushInterval time.Duration) *World {
 		missing:        make(map[coord.ChunkKey]*list.Element, 1024),
 		missingLRU:     list.New(),
 		flushing:       make(map[coord.ChunkKey]*chunkPixelCopy),
+		pendingVisited: make(map[coord.ChunkKey]int64),
 		stopCh:         make(chan struct{}),
 		doneCh:         make(chan struct{}),
 	}
@@ -205,11 +208,16 @@ func (w *World) flushLoop() {
 	defer ticker.Stop()
 
 	lastCheckpoint := time.Now()
+	lastVisitedFlush := time.Now()
 	for {
 		select {
 		case now := <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = w.flushDue(ctx, now)
+			if now.Sub(lastVisitedFlush) >= visitedFlushInterval {
+				_ = w.FlushVisited(ctx)
+				lastVisitedFlush = now
+			}
 			if now.Sub(lastCheckpoint) >= checkpointInterval && w.store != nil {
 				_ = w.store.Checkpoint(ctx, false)
 				lastCheckpoint = now
@@ -644,11 +652,14 @@ func (w *World) putCacheLocked(entry *chunkEntry) (*chunkEntry, []*chunkPixelCop
 }
 
 func (w *World) persistSnapshots(ctx context.Context, snaps []*chunkPixelCopy) error {
+	return w.persistSnapshotsAt(ctx, snaps, time.Now().Unix())
+}
+
+func (w *World) persistSnapshotsAt(ctx context.Context, snaps []*chunkPixelCopy, nowUnix int64) error {
 	if len(snaps) == 0 {
 		return nil
 	}
 
-	now := time.Now().Unix()
 	var upserts []store.ChunkRecord
 	var deletes []store.ChunkDelete
 
@@ -672,11 +683,12 @@ func (w *World) persistSnapshots(ctx context.Context, snaps []*chunkPixelCopy) e
 			}
 		}
 		upserts = append(upserts, store.ChunkRecord{
-			CX:        snap.key.CX,
-			CY:        snap.key.CY,
-			Version:   snap.version,
-			UpdatedAt: now,
-			PNG:       blob,
+			CX:          snap.key.CX,
+			CY:          snap.key.CY,
+			Version:     snap.version,
+			UpdatedAt:   nowUnix,
+			LastVisited: nowUnix,
+			PNG:         blob,
 		})
 	}
 
@@ -1610,11 +1622,293 @@ func (w *World) Close(ctx context.Context) error {
 		close(w.stopCh)
 	})
 	<-w.doneCh
-	err := w.FlushDirty(ctx)
+	err := w.FlushVisited(ctx)
+	if flushErr := w.FlushDirty(ctx); err == nil {
+		err = flushErr
+	}
 	if w.store != nil {
 		if cpErr := w.store.Checkpoint(ctx, true); err == nil {
 			err = cpErr
 		}
 	}
 	return err
+}
+
+// MarkVisited records that existing chunks were viewed at t; timestamps are flushed periodically to SQLite.
+func (w *World) MarkVisited(at time.Time, keys ...coord.ChunkKey) {
+	if w.store == nil || len(keys) == 0 {
+		return
+	}
+	ts := at.Unix()
+	w.mu.Lock()
+	for _, k := range keys {
+		if ts > w.pendingVisited[k] {
+			w.pendingVisited[k] = ts
+		}
+	}
+	w.mu.Unlock()
+}
+
+// FlushVisited persists queued chunk view timestamps to SQLite.
+func (w *World) FlushVisited(ctx context.Context) error {
+	if w.store == nil {
+		return nil
+	}
+	w.mu.Lock()
+	if len(w.pendingVisited) == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+	batch := w.pendingVisited
+	w.pendingVisited = make(map[coord.ChunkKey]int64)
+	w.mu.Unlock()
+
+	w.persistMu.Lock()
+	err := w.store.TouchChunksVisited(ctx, batch)
+	w.persistMu.Unlock()
+	if err != nil {
+		w.mu.Lock()
+		for k, ts := range batch {
+			if ts > w.pendingVisited[k] {
+				w.pendingVisited[k] = ts
+			}
+		}
+		w.mu.Unlock()
+	}
+	return err
+}
+
+type localRect struct {
+	lx0, ly0, lx1, ly1 int
+}
+
+func isLocalProtected(lx, ly int, rects []localRect) bool {
+	for _, r := range rects {
+		if lx >= r.lx0 && lx <= r.lx1 && ly >= r.ly0 && ly <= r.ly1 {
+			return true
+		}
+	}
+	return false
+}
+
+// ExpireResult summarizes one sweep of unvisited, unclaimed chunk expiration.
+type ExpireResult struct {
+	CheckedChunks   int
+	DeletedChunks   int
+	TrimmedChunks   int
+	ProtectedChunks int
+	ClearedPixels   int
+	ChangedChunks   []coord.ChunkKey
+}
+
+// ExpireStaleChunks clears stored chunks not visited or modified since cutoff, while preserving
+// active viewer chunks and all pixels covered by bounds returned from protectedFn (such as claims and starter area).
+func (w *World) ExpireStaleChunks(
+	ctx context.Context,
+	now time.Time,
+	cutoff time.Time,
+	activeKeys map[coord.ChunkKey]struct{},
+	protectedFn func(chunkBounds coord.Bounds) []coord.Bounds,
+	maxChunks int,
+) (ExpireResult, error) {
+	var res ExpireResult
+	if w.store == nil {
+		return res, nil
+	}
+	if maxChunks <= 0 {
+		maxChunks = 256
+	}
+	if err := w.FlushVisited(ctx); err != nil {
+		return res, err
+	}
+
+	stale, err := w.store.ListStaleChunks(ctx, cutoff.Unix(), maxChunks)
+	if err != nil {
+		return res, err
+	}
+	if len(stale) == 0 {
+		return res, nil
+	}
+
+	nowUnix := now.Unix()
+	var (
+		deletes    []store.ChunkDelete
+		deletedKeys []coord.ChunkKey
+		toPersist  []*chunkPixelCopy
+		toTouch    = make(map[coord.ChunkKey]int64)
+	)
+
+	for _, sc := range stale {
+		res.CheckedChunks++
+		key := coord.ChunkKey{CX: sc.CX, CY: sc.CY}
+		if _, active := activeKeys[key]; active {
+			toTouch[key] = nowUnix
+			res.ProtectedChunks++
+			continue
+		}
+
+		cMinX := coord.ChunkOrigin(key.CX)
+		cMinY := coord.ChunkOrigin(key.CY)
+		chunkBounds := coord.Bounds{
+			MinX: cMinX,
+			MinY: cMinY,
+			MaxX: cMinX + coord.ChunkSize - 1,
+			MaxY: cMinY + coord.ChunkSize - 1,
+		}
+
+		var localRects []localRect
+		fullChunkProtected := false
+		if protectedFn != nil {
+			for _, pb := range protectedFn(chunkBounds) {
+				lx0, ly0, lx1, ly1, ok := chunkIntersection(key, pb)
+				if !ok {
+					continue
+				}
+				if lx0 == 0 && ly0 == 0 && lx1 == coord.ChunkMask && ly1 == coord.ChunkMask {
+					fullChunkProtected = true
+					break
+				}
+				localRects = append(localRects, localRect{lx0: lx0, ly0: ly0, lx1: lx1, ly1: ly1})
+			}
+		}
+
+		if fullChunkProtected {
+			toTouch[key] = nowUnix
+			res.ProtectedChunks++
+			continue
+		}
+
+		if len(localRects) == 0 {
+			skip := false
+			w.mu.Lock()
+			if _, flushing := w.flushing[key]; flushing {
+				skip = true
+			} else if e, inCache := w.cache[key]; inCache {
+				if e.dirty || e.version > sc.Version {
+					skip = true
+				} else {
+					w.lru.Remove(e.elem)
+					delete(w.cache, key)
+				}
+			}
+			w.mu.Unlock()
+			if skip {
+				continue
+			}
+			deletes = append(deletes, store.ChunkDelete{CX: sc.CX, CY: sc.CY, MaxVersion: sc.Version})
+			deletedKeys = append(deletedKeys, key)
+			res.DeletedChunks++
+			res.ChangedChunks = append(res.ChangedChunks, key)
+			continue
+		}
+
+		// Partial protection: load chunk and erase only pixels outside protected bounds.
+		present, loadErr := w.loadChunksForKeys(ctx, []coord.ChunkKey{key})
+		if loadErr != nil {
+			return res, loadErr
+		}
+		if _, ok := present[key]; !ok {
+			toTouch[key] = nowUnix
+			res.ProtectedChunks++
+			continue
+		}
+
+		w.mu.Lock()
+		entry, inCache := w.cache[key]
+		if !inCache || entry.dirty || entry.version > sc.Version {
+			w.mu.Unlock()
+			continue
+		}
+		w.lru.MoveToFront(entry.elem)
+
+		cleared := 0
+		if entry.sparse != nil {
+			for pos := range entry.sparse {
+				lx := int(pos & 0xff)
+				ly := int(pos >> 8)
+				if !isLocalProtected(lx, ly, localRects) {
+					delete(entry.sparse, pos)
+					entry.nonWhite--
+					cleared++
+				}
+			}
+		} else if entry.rgb != nil {
+			for ly := range coord.ChunkSize {
+				for lx := range coord.ChunkSize {
+					if isLocalProtected(lx, ly, localRects) {
+						continue
+					}
+					off := (ly*coord.ChunkSize + lx) * 3
+					if entry.rgb[off] != 255 || entry.rgb[off+1] != 255 || entry.rgb[off+2] != 255 {
+						entry.rgb[off] = 255
+						entry.rgb[off+1] = 255
+						entry.rgb[off+2] = 255
+						entry.nonWhite--
+						cleared++
+					}
+				}
+			}
+		}
+
+		if cleared == 0 {
+			w.mu.Unlock()
+			toTouch[key] = nowUnix
+			res.ProtectedChunks++
+			continue
+		}
+
+		entry.version++
+		entry.dirty = true
+		if entry.firstDirtyAt.IsZero() {
+			entry.firstDirtyAt = now
+		}
+		entry.lastDirtyAt = now
+		entry.cachedPNG = nil
+		entry.cachedSparse = nil
+		snap := entry.snapshotCopy()
+		w.flushing[key] = snap
+		toPersist = append(toPersist, snap)
+		w.mu.Unlock()
+
+		res.ClearedPixels += cleared
+		res.ChangedChunks = append(res.ChangedChunks, key)
+		if snap.nonWhite == 0 {
+			res.DeletedChunks++
+		} else {
+			res.TrimmedChunks++
+		}
+	}
+
+	if len(deletes) > 0 {
+		w.persistMu.Lock()
+		delErr := w.store.CommitChunks(ctx, nil, deletes)
+		w.persistMu.Unlock()
+		if delErr != nil {
+			return res, delErr
+		}
+		w.mu.Lock()
+		for _, k := range deletedKeys {
+			if _, readded := w.cache[k]; !readded {
+				w.markMissingLocked(k)
+			}
+		}
+		w.mu.Unlock()
+	}
+
+	if len(toPersist) > 0 {
+		if persistErr := w.persistSnapshotsAt(ctx, toPersist, nowUnix); persistErr != nil {
+			return res, persistErr
+		}
+	}
+
+	if len(toTouch) > 0 {
+		w.persistMu.Lock()
+		touchErr := w.store.TouchChunksVisited(ctx, toTouch)
+		w.persistMu.Unlock()
+		if touchErr != nil {
+			return res, touchErr
+		}
+	}
+
+	return res, nil
 }

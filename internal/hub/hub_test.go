@@ -1244,3 +1244,102 @@ func TestStarterIdleAutoRefresh(t *testing.T) {
 		t.Fatalf("outside pixel (20,20) mutated: %+v", got)
 	}
 }
+
+func TestChunkExpirationProtectsClaimsAndStarterArea(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "hub-expire.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	w := world.New(st, 64, time.Hour)
+	defer func() { _ = w.Close(t.Context()) }()
+
+	var fakeUnix atomic.Int64
+	fakeUnix.Store(time.Now().Unix())
+	clock := func() time.Time { return time.Unix(fakeUnix.Load(), 0) }
+
+	starter := coord.Bounds{MinX: -64, MinY: -64, MaxX: 63, MaxY: 63}
+	cm, err := claims.New(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Claim overlaps chunk (1,0) partially at [256..300]x[0..40].
+	if _, err := cm.Create(ctx, "Builder", 256, 0, 300, 40); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(w, st,
+		WithStarterBounds(starter),
+		WithClock(clock),
+		WithRateLimits(ratelimit.DisabledConfig()),
+	)
+	h.SetClaims(cm)
+	defer h.Shutdown()
+
+	// Seed pixels across 4 areas:
+	// 1. Starter area (0,0) in chunk (0,0)
+	// 2. Claimed pixel (260,10) AND unclaimed pixel (400,10) in same chunk (1,0)
+	// 3. Unclaimed visited chunk (2,0) at (520,10)
+	// 4. Unclaimed unvisited chunk (3,0) at (780,10)
+	if _, err := w.ApplyPixels(ctx, []world.PixelOp{
+		{X: 0, Y: 0, R: 10, G: 20, B: 30},
+		{X: 260, Y: 10, R: 50, G: 60, B: 70},
+		{X: 400, Y: 10, R: 90, G: 100, B: 110},
+		{X: 520, Y: 10, R: 130, G: 140, B: 150},
+		{X: 780, Y: 10, R: 170, G: 180, B: 190},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.FlushDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a viewer panning over chunk (2,0) 6 days later, then disconnect so it isn't just active-sub protected.
+	fakeUnix.Add(6 * 24 * 3600)
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleWS))
+	defer srv.Close()
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFrameTimeout(t, conn, 2*time.Second) // OpWelcome
+	sendFrame(t, conn, protocol.EncodeViewport(protocol.ViewportMsg{CamX: 512, CamY: 0, ViewW: 64, ViewH: 64}))
+	waitForOp(t, conn, protocol.OpChunkSparse, 2*time.Second)
+	_ = conn.CloseNow()
+
+	// Advance clock to 8 days after initial write (cutoff = now - 7d = +1d; chunk (2,0) was visited at +6d).
+	fakeUnix.Add(2 * 24 * 3600)
+	res, err := h.ExpireStaleChunksOnce(ctx, 7*24*time.Hour, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DeletedChunks == 0 || res.TrimmedChunks == 0 {
+		t.Fatalf("expected at least 1 deleted and 1 trimmed chunk, got %+v", res)
+	}
+
+	checkPx := func(x, y int64, want color.RGBA, label string) {
+		t.Helper()
+		exp, err := w.ExportPNG(ctx, x, y, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(exp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := color.RGBAModel.Convert(img.At(0, 0)).(color.RGBA)
+		if got != want {
+			t.Fatalf("%s at (%d,%d) = %+v, want %+v", label, x, y, got, want)
+		}
+	}
+
+	checkPx(0, 0, color.RGBA{10, 20, 30, 255}, "starter area preserved")
+	checkPx(260, 10, color.RGBA{50, 60, 70, 255}, "claimed pixel preserved")
+	checkPx(400, 10, color.RGBA{255, 255, 255, 255}, "unclaimed pixel in claimed chunk cleared")
+	checkPx(520, 10, color.RGBA{130, 140, 150, 255}, "recently visited unclaimed chunk preserved")
+	checkPx(780, 10, color.RGBA{255, 255, 255, 255}, "stale unvisited unclaimed chunk cleared")
+}
