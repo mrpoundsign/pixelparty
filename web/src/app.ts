@@ -44,6 +44,9 @@ import {
 import {
   MAX_CLIPBOARD_DIM,
   normalizeSelection,
+  selectionContains,
+  selectionFromPoints,
+  unionSelections,
   computeEditBounds,
   rectWithinBounds,
   stampTopLeft,
@@ -146,6 +149,7 @@ type ToolName =
   | 'eyedropper'
   | 'pan'
   | 'select'
+  | 'wand'
   | 'paste';
 type DragMode = '' | 'draw' | 'shape' | 'pan' | 'select' | 'paste-position' | 'move-ref' | 'move-sym';
 type AfterSelectAction = '' | 'export' | 'overlay' | 'claim';
@@ -1337,6 +1341,12 @@ function captureSelectionPixels(sel: SelectionRect): ClipboardBuffer {
         rgba[off + 3] = 255;
       }
     }
+    if (sel.mask) {
+      const total = sel.w * sel.h;
+      for (let i = 0; i < total; i++) {
+        if (sel.mask[i] !== 1) rgba[i * 4 + 3] = 0;
+      }
+    }
     return { w: sel.w, h: sel.h, rgba };
   }
 
@@ -1380,6 +1390,12 @@ function captureSelectionPixels(sel: SelectionRect): ClipboardBuffer {
     }
   }
 
+  if (sel.mask) {
+    const total = sel.w * sel.h;
+    for (let i = 0; i < total; i++) {
+      if (sel.mask[i] !== 1) rgba[i * 4 + 3] = 0;
+    }
+  }
   return { w: sel.w, h: sel.h, rgba };
 }
 
@@ -1552,6 +1568,92 @@ function drawMarqueeBox(
   overlayCtx.strokeStyle = strokeColor;
   overlayCtx.lineDashOffset = 5;
   overlayCtx.strokeRect(sx + 1, sy + 1, Math.max(1, sw - 2), Math.max(1, sh - 2));
+
+  if (label) {
+    overlayCtx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const labelW = overlayCtx.measureText(label).width + 10;
+    const lx = Math.max(2, Math.min(w - labelW - 2, sx));
+    const ly = sy >= 20 ? sy - 18 : Math.min(h - 18, sy + 2);
+    overlayCtx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    overlayCtx.fillRect(lx, ly, labelW, 16);
+    overlayCtx.fillStyle = '#f8fafc';
+    overlayCtx.fillText(label, lx + 5, ly + 12);
+  }
+  overlayCtx.restore();
+}
+
+function drawMaskedSelection(
+  sel: SelectionRect,
+  strokeColor: string,
+  fillColor: string,
+  label: string
+): void {
+  const mask = sel.mask;
+  if (!mask) {
+    drawMarqueeBox(sel.x, sel.y, sel.w, sel.h, strokeColor, fillColor, label);
+    return;
+  }
+  const z = currentZoom();
+  const sx = Number(sel.x - state.camX) * z;
+  const sy = Number(sel.y - state.camY) * z;
+  const sw = sel.w * z;
+  const sh = sel.h * z;
+  const w = overlayCanvas.width;
+  const h = overlayCanvas.height;
+  if (sx + sw < -4 || sy + sh < -4 || sx > w + 4 || sy > h + 4) return;
+
+  const vx0 = Math.max(0, Math.floor(-sx / z) - 1);
+  const vy0 = Math.max(0, Math.floor(-sy / z) - 1);
+  const vx1 = Math.min(sel.w - 1, Math.ceil((w - sx) / z) + 1);
+  const vy1 = Math.min(sel.h - 1, Math.ceil((h - sy) / z) + 1);
+
+  overlayCtx.save();
+  if (fillColor) {
+    overlayCtx.fillStyle = fillColor;
+    for (let y = vy0; y <= vy1; y++) {
+      const row = y * sel.w;
+      const py = sy + y * z;
+      for (let x = vx0; x <= vx1; x++) {
+        if (mask[row + x] === 1) {
+          overlayCtx.fillRect(sx + x * z, py, z, z);
+        }
+      }
+    }
+  }
+
+  overlayCtx.beginPath();
+  for (let y = vy0; y <= vy1; y++) {
+    const row = y * sel.w;
+    const py = sy + y * z;
+    for (let x = vx0; x <= vx1; x++) {
+      if (mask[row + x] !== 1) continue;
+      const px = sx + x * z;
+      if (y === 0 || mask[(y - 1) * sel.w + x] !== 1) {
+        overlayCtx.moveTo(px, py);
+        overlayCtx.lineTo(px + z, py);
+      }
+      if (y === sel.h - 1 || mask[(y + 1) * sel.w + x] !== 1) {
+        overlayCtx.moveTo(px, py + z);
+        overlayCtx.lineTo(px + z, py + z);
+      }
+      if (x === 0 || mask[row + (x - 1)] !== 1) {
+        overlayCtx.moveTo(px, py);
+        overlayCtx.lineTo(px, py + z);
+      }
+      if (x === sel.w - 1 || mask[row + (x + 1)] !== 1) {
+        overlayCtx.moveTo(px + z, py);
+        overlayCtx.lineTo(px + z, py + z);
+      }
+    }
+  }
+  overlayCtx.lineWidth = 2;
+  overlayCtx.setLineDash([5, 5]);
+  overlayCtx.strokeStyle = '#0f172a';
+  overlayCtx.lineDashOffset = 0;
+  overlayCtx.stroke();
+  overlayCtx.strokeStyle = strokeColor;
+  overlayCtx.lineDashOffset = 5;
+  overlayCtx.stroke();
 
   if (label) {
     overlayCtx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1839,11 +1941,8 @@ function renderOverlay(): void {
     );
   } else {
     if (state.selection !== null) {
-      drawMarqueeBox(
-        state.selection.x,
-        state.selection.y,
-        state.selection.w,
-        state.selection.h,
+      drawMaskedSelection(
+        state.selection,
         '#38bdf8',
         'rgba(56, 189, 248, 0.12)',
         `${state.selection.w}×${state.selection.h}`
@@ -2537,7 +2636,7 @@ function canEditLivePoints(pts: readonly PointTuple[]): boolean {
 function isInsideSelection(wx: bigint, wy: bigint): boolean {
   const sel = state.selection;
   if (!sel) return true;
-  return wx >= sel.x && wx < sel.x + BigInt(sel.w) && wy >= sel.y && wy < sel.y + BigInt(sel.h);
+  return selectionContains(sel, wx, wy);
 }
 
 function shouldUseCustomStrokePath(): boolean {
@@ -2794,9 +2893,10 @@ function applyShadeSegment(x0: bigint, y0: bigint, x1: bigint, y1: bigint): void
 
 function resolveFillBounds(
   wx: bigint,
-  wy: bigint
+  wy: bigint,
+  ignoreSelection = false
 ): { bounds: WorldBounds; source: 'selection' | 'claim' | 'viewport' } {
-  if (state.selection) {
+  if (!ignoreSelection && state.selection) {
     const sx1 = state.selection.x + BigInt(state.selection.w - 1);
     const sy1 = state.selection.y + BigInt(state.selection.h - 1);
     if (wx >= state.selection.x && wx <= sx1 && wy >= state.selection.y && wy <= sy1) {
@@ -2918,6 +3018,45 @@ function performBucketFill(wx: bigint, wy: bigint): void {
       showToast(`Filled ${sent} px (${skipped} blocked/clipped)`);
     }
   });
+}
+
+function performMagicWand(wx: bigint, wy: bigint, additive: boolean): void {
+  const layer = getActiveDraftLayer();
+  const { bounds, source } = resolveFillBounds(wx, wy, true);
+  const target = layer ? getLayerPixel(layer, wx, wy) : readPixelFromChunk(wx, wy);
+  const res = floodFillBounded(
+    wx,
+    wy,
+    bounds,
+    (x, y) => (layer ? getLayerPixel(layer, x, y) : readPixelFromChunk(x, y)),
+    (c) => colorsEqual(c, target),
+    MAX_FLOOD_FILL_PIXELS
+  );
+  if (res.exceededLimit) {
+    showToast(`Wand aborted: area exceeds ${MAX_FLOOD_FILL_PIXELS.toLocaleString()} px limit`);
+    return;
+  }
+  if (source === 'viewport' && res.touchedBounds) {
+    showToast('Wand aborted: unbounded open area — zoom out or select inside a claim');
+    return;
+  }
+  const wandSel = selectionFromPoints(res.points);
+  if (!wandSel) {
+    showToast('Selection too large');
+    return;
+  }
+  if (additive && state.selection) {
+    const merged = unionSelections(state.selection, wandSel);
+    if (!merged) {
+      showToast('Combined selection too large');
+      return;
+    }
+    state.selection = merged;
+  } else {
+    state.selection = wandSel;
+  }
+  updateClipboardUI();
+  scheduleRender();
 }
 
 function activeShapeToolId(): ToolId | 0 {
@@ -3133,6 +3272,11 @@ pixelCanvas.addEventListener('pointerdown', (e) => {
 
   if (state.tool === 'fill') {
     performBucketFill(wx, wy);
+    return;
+  }
+
+  if (state.tool === 'wand') {
+    performMagicWand(wx, wy, e.shiftKey);
     return;
   }
 
@@ -3509,10 +3653,19 @@ function finishPointerDrag(e: PointerEvent, cancelled = false): void {
       scheduleRender();
       return;
     }
-    if (sel.w === 1 && sel.h === 1 && state.hadSelectionBeforeDrag) {
+    if (sel.w === 1 && sel.h === 1 && state.hadSelectionBeforeDrag && !e.shiftKey) {
       state.selection = null;
       updateClipboardUI();
       showToast('Selection cleared');
+    } else if (e.shiftKey && state.selection) {
+      const merged = unionSelections(state.selection, sel);
+      if (!merged) {
+        showToast('Combined selection too large');
+      } else {
+        state.selection = merged;
+        updateClipboardUI();
+        showToast(`Selection expanded to ${merged.w}×${merged.h}`);
+      }
     } else {
       state.selection = sel;
       updateClipboardUI();
@@ -4896,6 +5049,9 @@ window.addEventListener('keydown', (e) => {
     case 's':
     case 'm':
       selectTool('select');
+      break;
+    case 'w':
+      selectTool('wand');
       break;
     case 'x':
       swapPrimarySecondaryColors();

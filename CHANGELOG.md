@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Magic Wand & Arbitrary Selections**: Added the **Wand** (`W`) tool for contiguous same-color pixel selections (with the same bounds and 16,384 px limits as Bucket Fill), plus `Shift+Click` (Wand) and `Shift+Drag` (Select) to union into arbitrary pixel-masked selections.
 - **Brush Opacity Slider**: Added a compact `5%–100%` Opacity slider inside the Color & Palette popover that alpha-blends strokes, shapes, and bucket fills against underlying pixels without compounding during a stroke.
 - **Unvisited Area Expiration (Except Claims)**: Tracks per-chunk visit timestamps (`last_visited`) and periodically clears unvisited, unclaimed chunks after 7 days (`-chunk-expire` / `PIXELPARTY_CHUNK_EXPIRE`, default `168h`), while preserving all land claims, active viewer areas, and the `#welcome` starter area.
 

@@ -4,6 +4,9 @@ import { MIN_WORLD, MAX_WORLD } from './sha256.ts';
 import { OP, encodePixelBatch, decodeMessage } from './protocol.ts';
 import {
   normalizeSelection,
+  selectionContains,
+  selectionFromPoints,
+  unionSelections,
   computeEditBounds,
   rectWithinBounds,
   stampTopLeft,
@@ -145,4 +148,32 @@ test('preview alpha mask and batch chunking with clipping and wire round-trip', 
   assert.equal(opaqueRes.clippedPixels, 0);
   assert.equal(opaqueRes.totalPixels, 9);
   assert.equal(opaqueRes.batches.length, 3);
+});
+
+test('selectionFromPoints, selectionContains, and unionSelections handle arbitrary masks', () => {
+  const L = selectionFromPoints([
+    [10n, 20n],
+    [10n, 21n],
+    [11n, 21n],
+  ]);
+  assert.ok(L);
+  assert.equal(L.x, 10n);
+  assert.equal(L.y, 20n);
+  assert.equal(L.w, 2);
+  assert.equal(L.h, 2);
+  assert.equal(selectionContains(L, 10n, 20n), true);
+  assert.equal(selectionContains(L, 11n, 20n), false);
+  assert.equal(selectionContains(L, 11n, 21n), true);
+
+  const box = normalizeSelection(12n, 20n, 13n, 21n);
+  const merged = unionSelections(L, box);
+  assert.ok(merged);
+  assert.equal(merged.x, 10n);
+  assert.equal(merged.y, 20n);
+  assert.equal(merged.w, 4);
+  assert.equal(merged.h, 2);
+  assert.equal(selectionContains(merged, 10n, 20n), true);
+  assert.equal(selectionContains(merged, 11n, 20n), false);
+  assert.equal(selectionContains(merged, 12n, 20n), true);
+  assert.equal(selectionContains(merged, 13n, 21n), true);
 });

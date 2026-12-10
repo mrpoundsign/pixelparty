@@ -2,6 +2,7 @@ import { MIN_WORLD, MAX_WORLD } from './sha256.ts';
 import { MAX_PIXEL_BATCH, type PixelDelta } from './protocol.ts';
 
 export const MAX_CLIPBOARD_DIM = 512;
+export const MAX_SELECTION_MASK_PIXELS = 4_194_304;
 export const VIEWPORT_EDIT_MARGIN = 256n;
 const MAX_DELTA_I16 = 32000n;
 
@@ -10,6 +11,7 @@ export interface SelectionRect {
   y: bigint;
   w: number;
   h: number;
+  mask?: Uint8Array;
 }
 
 export interface ClipboardBuffer {
@@ -49,6 +51,79 @@ export function normalizeSelection(x0: bigint, y0: bigint, x1: bigint, y1: bigin
     w: Number(maxX - minX + 1n),
     h: Number(maxY - minY + 1n),
   };
+}
+
+/** Return true if world coordinate (wx, wy) is inside the selection (respecting optional pixel mask). */
+export function selectionContains(sel: SelectionRect, wx: bigint, wy: bigint): boolean {
+  if (wx < sel.x || wx >= sel.x + BigInt(sel.w) || wy < sel.y || wy >= sel.y + BigInt(sel.h)) {
+    return false;
+  }
+  if (!sel.mask) return true;
+  return sel.mask[Number(wy - sel.y) * sel.w + Number(wx - sel.x)] === 1;
+}
+
+/** Build an arbitrary masked selection from a non-empty list of world coordinates. */
+export function selectionFromPoints(points: ReadonlyArray<readonly [bigint, bigint]>): SelectionRect | null {
+  if (points.length === 0) return null;
+  let minX = points[0][0];
+  let maxX = minX;
+  let minY = points[0][1];
+  let maxY = minY;
+  for (let i = 1; i < points.length; i++) {
+    const [x, y] = points[i];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const w = Number(maxX - minX + 1n);
+  const h = Number(maxY - minY + 1n);
+  if (w * h > MAX_SELECTION_MASK_PIXELS) return null;
+  const mask = new Uint8Array(w * h);
+  for (const [x, y] of points) {
+    mask[Number(y - minY) * w + Number(x - minX)] = 1;
+  }
+  return { x: minX, y: minY, w, h, mask };
+}
+
+/** Merge two selections into a single masked selection covering their union. */
+export function unionSelections(a: SelectionRect, b: SelectionRect): SelectionRect | null {
+  const aMaxX = a.x + BigInt(a.w - 1);
+  const aMaxY = a.y + BigInt(a.h - 1);
+  const bMaxX = b.x + BigInt(b.w - 1);
+  const bMaxY = b.y + BigInt(b.h - 1);
+  const minX = a.x < b.x ? a.x : b.x;
+  const minY = a.y < b.y ? a.y : b.y;
+  const maxX = aMaxX > bMaxX ? aMaxX : bMaxX;
+  const maxY = aMaxY > bMaxY ? aMaxY : bMaxY;
+  const w = Number(maxX - minX + 1n);
+  const h = Number(maxY - minY + 1n);
+  if (w * h > MAX_SELECTION_MASK_PIXELS) return null;
+
+  const mask = new Uint8Array(w * h);
+  const stamp = (sel: SelectionRect): void => {
+    const ox = Number(sel.x - minX);
+    const oy = Number(sel.y - minY);
+    if (!sel.mask) {
+      for (let y = 0; y < sel.h; y++) {
+        const row = (oy + y) * w + ox;
+        mask.fill(1, row, row + sel.w);
+      }
+      return;
+    }
+    for (let y = 0; y < sel.h; y++) {
+      const dstRow = (oy + y) * w + ox;
+      const srcRow = y * sel.w;
+      for (let x = 0; x < sel.w; x++) {
+        if (sel.mask[srcRow + x] === 1) {
+          mask[dstRow + x] = 1;
+        }
+      }
+    }
+  };
+  stamp(a);
+  stamp(b);
+  return { x: minX, y: minY, w, h, mask };
 }
 
 /** Match Go hub.pointNearViewport bounds so stamped/erased pixels stay within server validation. */
